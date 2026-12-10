@@ -32,6 +32,7 @@ export interface Settings {
   healthGraphSettings: HealthGraphSettings // 健康グラフ表示設定
   healthConnectSettings: HealthConnectSettings // Health Connect連携設定
   expenseChartSettings: ExpenseChartSettings // 収支推移グラフ表示設定
+  dailyCheckInModalEnabled: boolean // デイリーチェックインモーダルの自動表示
   height?: number // 身長（cm）- BMI計算に使用
 }
 
@@ -73,6 +74,7 @@ export const useSettingsStore = defineStore('settings', {
       },
     } as ExpenseChartSettings,
     expenseCategoryChartType: 'doughnut' as ExpenseCategoryChartType,
+    dailyCheckInModalEnabled: true, // デフォルトは有効
     height: undefined as number | undefined, // 身長（cm）- BMI計算に使用
     backgroundImageUrl: null as string | null, // Fileオブジェクトから生成されたURL
     mediaQueryListener: null as ((e: MediaQueryListEvent) => void) | null, // システムダークモード検知用リスナー
@@ -155,6 +157,9 @@ export const useSettingsStore = defineStore('settings', {
               ...settings.expenseChartSettings?.visibleDatasets,
             },
           }
+          this.dailyCheckInModalEnabled = typeof settings.dailyCheckInModalEnabled === 'boolean'
+            ? settings.dailyCheckInModalEnabled
+            : true
           this.height = settings.height
 
           // Fileオブジェクトの場合はObject URLを生成
@@ -207,6 +212,7 @@ export const useSettingsStore = defineStore('settings', {
             visibleDatasets: { ...this.expenseChartSettings.visibleDatasets },
           }, // reactive proxyをplain objectに変換
           ...(expenseCategoryChartType ? { expenseCategoryChartType } : {}),
+          dailyCheckInModalEnabled: this.dailyCheckInModalEnabled,
           height: this.height,
           updated_at: new Date(),
         })
@@ -332,6 +338,14 @@ export const useSettingsStore = defineStore('settings', {
 
     async setHeight(height: number | undefined) {
       this.height = height
+      await this.saveSettings()
+    },
+
+    /**
+     * デイリーチェックインモーダルの自動表示設定を更新
+     */
+    async setDailyCheckInModalEnabled(enabled: boolean) {
+      this.dailyCheckInModalEnabled = enabled
       await this.saveSettings()
     },
 

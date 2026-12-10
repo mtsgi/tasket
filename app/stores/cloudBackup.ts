@@ -351,7 +351,7 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
         const streakStore = useStreakStore()
         await streakStore.runWithAutoCheckInSuspended(async () => {
           await applyBackupData(data, 'replace')
-          streakStore.showDailyModal = false
+          streakStore.closeDailyModal()
           if (data.settings.length || data.categories) {
             await useSettingsStore().loadSettings()
             await useLockStore().loadSettings()

@@ -84,8 +84,13 @@ export default defineNuxtConfig({
     clientBundle: {
       icons: [
         ...expenseCategoryIcons,
-        'mdi:chart-donut', 'mdi:chevron-up', 'mdi:chevron-down',
+        'mdi:chart-donut', 'mdi:chevron-up', 'mdi:chevron-down', 'mdi:chevron-left', 'mdi:chevron-right',
         'mdi:pencil', 'mdi:delete-outline', 'mdi:plus', 'mdi:close',
+        'mdi:fire', 'mdi:notebook-edit-outline', 'mdi:heart-pulse', 'mdi:check-circle-outline',
+        'mdi:clipboard-check-outline', 'mdi:cash-multiple', 'mdi:food', 'mdi:scale-bathroom',
+        'mdi:sleep', 'mdi:heart', 'mdi:walk', 'mdi:trophy', 'mdi:trophy-outline', 'mdi:crown',
+        'mdi:flag-variant', 'mdi:sprout', 'mdi:star-four-points', 'mdi:calendar-today',
+        'mdi:calendar-check', 'mdi:check', 'mdi:minus', 'mdi:replay',
       ],
     },
   },

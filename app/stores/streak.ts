@@ -2,13 +2,15 @@ import { defineStore } from 'pinia'
 import type { DailyActivity } from '~/types/item'
 import { getAllDailyActivities, recordDailyActivity } from '~/utils/db'
 import { getEffectiveDateForTime } from '~/utils/dateHelpers'
-import { calculateStreak, collectRecordDates } from '~/utils/streak'
-import type { StreakSummary } from '~/utils/streak'
+import { calculateStreak, collectRecordDates, evaluateCheckInStatus } from '~/utils/streak'
+import type { CheckInStatus, StreakSummary } from '~/utils/streak'
 import { useSettingsStore } from '~/stores/settings'
 import { useLockStore } from '~/stores/lock'
 import { useHealthDataStore } from '~/stores/healthData'
 import { useRoutinesStore } from '~/stores/routines'
 import { useItemsStore } from '~/stores/items'
+
+export type DailyModalTrigger = 'auto' | 'replay'
 
 interface PendingCheckIn {
   now?: Date
@@ -65,6 +67,10 @@ export const useStreakStore = defineStore('streak', {
     dailyActivities: [] as DailyActivity[],
     now: new Date(),
     showDailyModal: false,
+    modalTrigger: null as DailyModalTrigger | null,
+    modalDate: null as string | null,
+    modalOpenSeq: 0,
+    pendingOpenCalendarSeq: 0,
     isCheckingIn: false,
     isAutoCheckInSuspended: false,
     error: null as string | null,
@@ -73,6 +79,12 @@ export const useStreakStore = defineStore('streak', {
     today: state => getEffectiveDateForTime(state.now, useSettingsStore().dateChangeLine),
     usage(): ReturnType<typeof calculateStreak> {
       return calculateStreak(this.dailyActivities.map(activity => activity.date), this.today)
+    },
+    checkInStatus(): CheckInStatus {
+      return evaluateCheckInStatus(this.dailyActivities.map(activity => activity.date), this.today)
+    },
+    usageActivitiesByDate(): Map<string, DailyActivity> {
+      return new Map(this.dailyActivities.map(activity => [activity.date, activity]))
     },
     recordDates(): ReturnType<typeof collectRecordDates> {
       return collectRecordDates(
@@ -90,6 +102,51 @@ export const useStreakStore = defineStore('streak', {
   actions: {
     async refreshHistory() {
       this.dailyActivities = await getAllDailyActivities()
+    },
+
+    /**
+     * チェックインモーダルを表示する（UI状態のみを更新し、DB記録は行わない）
+     */
+    openDailyModal(trigger: DailyModalTrigger = 'replay', targetDate?: string) {
+      this.showDailyModal = true
+      this.modalTrigger = trigger
+      this.modalDate = targetDate ?? this.today
+      this.modalOpenSeq += 1
+    },
+
+    /**
+     * チェックインモーダルを閉じて表示待機状態をクリアする
+     */
+    closeDailyModal() {
+      this.showDailyModal = false
+      this.modalTrigger = null
+      this.modalDate = null
+    },
+
+    /**
+     * 待機中または表示中のモーダル対象日が現在実効日付より古い場合に破棄する
+     */
+    invalidateStaleModal(referenceNow: Date = new Date()): boolean {
+      const actualToday = getEffectiveDateForTime(referenceNow, useSettingsStore().dateChangeLine)
+      if (this.showDailyModal && this.modalDate !== null && this.modalDate !== actualToday) {
+        this.closeDailyModal()
+        return true
+      }
+      return false
+    },
+
+    /**
+     * 月次画面のスタンプ帳を展開・表示するリクエストを発行する
+     */
+    requestOpenStampCalendar() {
+      this.pendingOpenCalendarSeq += 1
+    },
+
+    /**
+     * スタンプ帳の展開リクエストを消化済みにする
+     */
+    consumeOpenStampCalendarRequest() {
+      this.pendingOpenCalendarSeq = 0
     },
 
     /**
@@ -211,7 +268,12 @@ export const useStreakStore = defineStore('streak', {
           for (let attempt = 0; attempt < 3; attempt++) {
             runtime.inFlightDate = currentDate
             this.now = currentNow
-            const dateChangeLine = useSettingsStore().dateChangeLine
+            // 日付変更線を超えて実効日付が変わった場合、古い日付向けの待機モーダルを破棄する
+            if (this.showDailyModal && this.modalDate !== null && this.modalDate !== currentDate) {
+              this.closeDailyModal()
+            }
+            const settings = useSettingsStore()
+            const dateChangeLine = settings.dateChangeLine
             const created = await recordDailyActivity({
               date: currentDate,
               firstOpenedAt: currentNow,
@@ -220,8 +282,9 @@ export const useStreakStore = defineStore('streak', {
             await this.refreshHistory()
             if (created) {
               createdAny = true
-              if (showModal && runtime.suspendCount === 0) {
-                this.showDailyModal = true
+              // 自動表示設定がOFFでも記録自体は保存済みとし、モーダル演出のみ抑止する
+              if (showModal && settings.dailyCheckInModalEnabled && runtime.suspendCount === 0) {
+                this.openDailyModal('auto', currentDate)
               }
             }
 

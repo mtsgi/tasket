@@ -390,5 +390,8 @@ export interface AppSettings {
   expenseChartSettings?: ExpenseChartSettings
   expenseCategoryChartType?: ExpenseCategoryChartType
 
+  // デイリーチェックイン設定
+  dailyCheckInModalEnabled?: boolean // 初回利用時のチェックインモーダル自動表示（デフォルト: true）
+
   updated_at: Date // 更新日時
 }
