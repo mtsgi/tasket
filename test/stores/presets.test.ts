@@ -116,7 +116,9 @@ describe('usePresetsStore', () => {
         const { updatePreset } = await import('~/utils/db')
 
         const store = usePresetsStore()
-        store.presets = [createPreset({ id: 'p1', title: '古い名前' })]
+        const preset = createPreset({ id: 'p1', title: '古い名前' })
+        store.presets = [preset]
+        vi.mocked(updatePreset).mockResolvedValueOnce({ ...preset, title: '新しい名前' })
 
         const result = await store.updatePresetById('p1', { title: '新しい名前' })
 

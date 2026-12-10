@@ -3,7 +3,7 @@
  * クラウドストレージへのデータバックアップ・復元を管理
  */
 
-import type { HealthData, Item, Routine, RoutineLog, DayTitle, AppSettings, DailyActivity } from './item'
+import type { ExpenseCategory, Preset, HealthData, Item, Routine, RoutineLog, DayTitle, AppSettings, DailyActivity } from './item'
 
 export interface SerializedDailyActivity extends Omit<DailyActivity, 'firstOpenedAt'> {
   firstOpenedAt: string
@@ -121,10 +121,16 @@ export interface BackupHistory {
  * バックアップデータの構造（エクスポートと同じ形式）
  * すべてのDate型フィールドはISO文字列形式でシリアライズされています。
  */
+export interface SerializedPreset extends Omit<Preset, 'created_at'> {
+  created_at: string
+}
+
 export interface BackupData {
   version: number
   exportedAt: string
   items: SerializedItem[]
+  expenseCategories?: ExpenseCategory[]
+  presets?: SerializedPreset[]
   routines?: SerializedRoutine[]
   routineLogs?: SerializedRoutineLog[]
   dayTitles?: SerializedDayTitle[]

@@ -7,7 +7,7 @@ import { toRaw } from 'vue'
 import { v4 as uuidv4 } from 'uuid'
 import type { Item, ItemType } from '~/types/item'
 import { getAllItems, addItem, updateItem, deleteItem } from '~/utils/db'
-import { getStartOfMonth, getEndOfMonth, getStartOfEffectiveDay, getEndOfEffectiveDay, getStartOfYear, getEndOfYear } from '~/utils/dateHelpers'
+import { getStartOfMonth, getEndOfMonth, getStartOfEffectiveDay, getEndOfEffectiveDay, addMonths, addYears } from '~/utils/dateHelpers'
 import { useSettingsStore } from '~/stores/settings'
 
 interface ItemsFetchState {
@@ -72,12 +72,14 @@ export const useItemsStore = defineStore('items', {
      */
     getItemsByMonth: (state) => {
       return (yearMonth: string) => {
-        const startOfMonth = getStartOfMonth(yearMonth + '-01')
-        const endOfMonth = getEndOfMonth(yearMonth + '-01')
+        const date = yearMonth + '-01'
+        const { dateChangeLine } = useSettingsStore()
+        const startOfMonth = getStartOfEffectiveDay(date, dateChangeLine)
+        const endOfMonth = getStartOfEffectiveDay(addMonths(date, 1), dateChangeLine)
         return state.items
           .filter((item) => {
             const scheduledAt = new Date(item.scheduled_at)
-            return scheduledAt >= startOfMonth && scheduledAt <= endOfMonth
+            return scheduledAt >= startOfMonth && scheduledAt < endOfMonth
           })
           .sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime())
       }
@@ -90,12 +92,14 @@ export const useItemsStore = defineStore('items', {
      */
     getItemsByYear: (state) => {
       return (year: string) => {
-        const startOfYear = getStartOfYear(year + '-01-01')
-        const endOfYear = getEndOfYear(year + '-01-01')
+        const date = year + '-01-01'
+        const { dateChangeLine } = useSettingsStore()
+        const startOfYear = getStartOfEffectiveDay(date, dateChangeLine)
+        const endOfYear = getStartOfEffectiveDay(addYears(date, 1), dateChangeLine)
         return state.items
           .filter((item) => {
             const scheduledAt = new Date(item.scheduled_at)
-            return scheduledAt >= startOfYear && scheduledAt <= endOfYear
+            return scheduledAt >= startOfYear && scheduledAt < endOfYear
           })
           .sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime())
       }
@@ -313,6 +317,7 @@ export const useItemsStore = defineStore('items', {
       type: ItemType
       scheduled_at: Date
       notes?: string
+      categoryId?: string
       mealLog?: import('~/types/item').MealLog
       photos?: string[]
       is_important?: boolean
@@ -322,6 +327,7 @@ export const useItemsStore = defineStore('items', {
         title: data.title,
         amount: data.amount,
         type: data.type,
+        ...(data.type === 'expense' && data.categoryId ? { categoryId: data.categoryId } : {}),
         is_completed: false,
         is_important: data.is_important ?? false,
         scheduled_at: data.scheduled_at,
@@ -348,28 +354,18 @@ export const useItemsStore = defineStore('items', {
      * @returns 更新されたアイテム、または見つからない場合はnull
      */
     async updateItemById(id: string, data: Partial<Omit<Item, 'id' | 'created_at'>>) {
+      if (!this.items.some(item => item.id === id)) return null
+      const changes = { ...data }
+      if (changes.photos) changes.photos = toRaw(changes.photos)
+      const updatedItem = await updateItem(id, changes)
+      if (!updatedItem) return null
+      const fetchState = getItemsFetchState(this)
+      fetchState.generation += 1
+      fetchState.inFlight = null
+      fetchState.inFlightToken = null
       const index = this.items.findIndex(item => item.id === id)
-      if (index !== -1) {
-        const currentItem = this.items[index]
-        // Proxyオブジェクトを避けるため、toRawを使用してプレーンオブジェクトに変換
-        // photosフィールドも配列の場合はtoRawで変換
-        const updatedData = { ...data }
-        if (updatedData.photos) {
-          updatedData.photos = toRaw(updatedData.photos)
-        }
-        const updatedItem = {
-          ...toRaw(currentItem),
-          ...updatedData,
-        } as Item
-        await updateItem(updatedItem)
-        const fetchState = getItemsFetchState(this)
-        fetchState.generation += 1
-        fetchState.inFlight = null
-        fetchState.inFlightToken = null
-        this.items[index] = updatedItem
-        return updatedItem
-      }
-      return null
+      if (index !== -1) this.items[index] = updatedItem
+      return updatedItem
     },
 
     /**

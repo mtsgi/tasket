@@ -1,5 +1,6 @@
 import license from 'rollup-plugin-license'
 import path from 'node:path'
+import { expenseCategoryIcons } from './app/utils/expenseCategories'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -77,6 +78,15 @@ export default defineNuxtConfig({
     compilation: {
       strictMessage: false,
       escapeHtml: false,
+    },
+  },
+  icon: {
+    clientBundle: {
+      icons: [
+        ...expenseCategoryIcons,
+        'mdi:chart-donut', 'mdi:chevron-up', 'mdi:chevron-down',
+        'mdi:pencil', 'mdi:delete-outline', 'mdi:plus', 'mdi:close',
+      ],
     },
   },
 })

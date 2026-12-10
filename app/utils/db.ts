@@ -4,14 +4,19 @@
  * idb ライブラリを使用してIndexedDBを操作します。
  */
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import type { Item, DayTitle, Routine, RoutineLog, Preset, AppSettings, HealthData, DailyActivity } from '~/types/item'
+import type { Item, DayTitle, Routine, RoutineLog, Preset, AppSettings, HealthData, DailyActivity, ExpenseCategory } from '~/types/item'
 import type { CloudBackupConfig, BackupHistory } from '~/types/cloudBackup'
+import { defaultExpenseCategories, ExpenseCategoryError, sortCategories } from '~/utils/expenseCategories'
 
 /**
  * データベーススキーマの型定義
  * itemsストア、dayTitlesストア、routinesストア、routineLogsストア、presetsストア、appSettingsストア、healthDataストアを定義
  */
 interface TasketDB extends DBSchema {
+  expenseCategories: {
+    key: string
+    value: ExpenseCategory
+  }
   dailyActivities: {
     key: string
     value: DailyActivity
@@ -86,7 +91,7 @@ interface TasketDB extends DBSchema {
 
 // データベース名とバージョン
 export const DB_NAME = 'tasket-db'
-export const DB_VERSION = 9
+export const DB_VERSION = 10
 
 // データベース接続のシングルトンインスタンス
 let dbPromise: Promise<IDBPDatabase<TasketDB>> | null = null
@@ -265,6 +270,13 @@ export function getDB(): Promise<IDBPDatabase<TasketDB>> {
         if (oldVersion < 9) {
           db.createObjectStore('dailyActivities', { keyPath: 'date' })
         }
+        if (oldVersion < 10) {
+          const categories = db.createObjectStore('expenseCategories', { keyPath: 'id' })
+          for (const category of defaultExpenseCategories) {
+            // 書き込みエラー時は IndexedDB がアップグレード全体を中止する。
+            void categories.add(category).catch(() => {})
+          }
+        }
       },
       blocked() {
         console.warn('データベースのアップグレードが他タブによりブロックされています')
@@ -339,15 +351,18 @@ export async function getAllItems(): Promise<Item[]> {
   const db = await getDB()
   const items = await db.getAll('items')
   // IndexedDBから取得した日付文字列をDateオブジェクトに変換
-  return items.map(item => ({
+  return items.map(normalizeItem)
+}
+
+export function normalizeItem(item: Item): Item {
+  return {
     ...item,
     scheduled_at: new Date(item.scheduled_at),
     executed_at: item.executed_at ? new Date(item.executed_at) : null,
     created_at: new Date(item.created_at),
-    notes: item.notes || '', // 既存データの互換性のため
-    is_important: item.is_important ?? false, // 既存データの互換性のため
-    mealLog: item.mealLog, // 食事ログデータ
-  }))
+    notes: item.notes || '',
+    is_important: item.is_important ?? false,
+  }
 }
 
 /**
@@ -358,18 +373,7 @@ export async function getAllItems(): Promise<Item[]> {
 export async function getItemById(id: string): Promise<Item | undefined> {
   const db = await getDB()
   const item = await db.get('items', id)
-  if (item) {
-    return {
-      ...item,
-      scheduled_at: new Date(item.scheduled_at),
-      executed_at: item.executed_at ? new Date(item.executed_at) : null,
-      created_at: new Date(item.created_at),
-      notes: item.notes || '', // 既存データの互換性のため
-      is_important: item.is_important ?? false, // 既存データの互換性のため
-      mealLog: item.mealLog, // 食事ログデータ
-    }
-  }
-  return undefined
+  return item ? normalizeItem(item) : undefined
 }
 
 /**
@@ -378,16 +382,28 @@ export async function getItemById(id: string): Promise<Item | undefined> {
  */
 export async function addItem(item: Item): Promise<void> {
   const db = await getDB()
-  await db.add('items', item)
+  const tx = db.transaction(['items', 'expenseCategories'], 'readwrite')
+  await commitTransaction(tx, async () => {
+    await tx.objectStore('items').add(await validateCategoryReference({ ...item }, id => tx.objectStore('expenseCategories').get(id)))
+  })
 }
 
 /**
  * アイテムを更新
- * @param item - 更新するアイテム
+ * @param id - 更新するアイテムのID
+ * @param changes - 更新するフィールド
  */
-export async function updateItem(item: Item): Promise<void> {
+export async function updateItem(id: string, changes: Partial<Omit<Item, 'id' | 'created_at'>>): Promise<Item | undefined> {
   const db = await getDB()
-  await db.put('items', item)
+  const tx = db.transaction(['items', 'expenseCategories'], 'readwrite')
+  return commitTransaction(tx, async () => {
+    const store = tx.objectStore('items')
+    const current = await store.get(id)
+    if (!current) return undefined
+    const updated = await validateCategoryReference({ ...current, ...changes }, key => tx.objectStore('expenseCategories').get(key))
+    await store.put(updated)
+    return normalizeItem(updated)
+  })
 }
 
 /**
@@ -647,16 +663,28 @@ export async function getPresetById(id: string): Promise<Preset | undefined> {
  */
 export async function addPreset(preset: Preset): Promise<void> {
   const db = await getDB()
-  await db.add('presets', preset)
+  const tx = db.transaction(['presets', 'expenseCategories'], 'readwrite')
+  await commitTransaction(tx, async () => {
+    await tx.objectStore('presets').add(await validateCategoryReference({ ...preset }, id => tx.objectStore('expenseCategories').get(id)))
+  })
 }
 
 /**
  * プリセットを更新
- * @param preset - 更新するプリセット
+ * @param id - 更新するプリセットのID
+ * @param changes - 更新するフィールド
  */
-export async function updatePreset(preset: Preset): Promise<void> {
+export async function updatePreset(id: string, changes: Partial<Omit<Preset, 'id' | 'created_at'>>): Promise<Preset | undefined> {
   const db = await getDB()
-  await db.put('presets', preset)
+  const tx = db.transaction(['presets', 'expenseCategories'], 'readwrite')
+  return commitTransaction(tx, async () => {
+    const store = tx.objectStore('presets')
+    const current = await store.get(id)
+    if (!current) return undefined
+    const updated = await validateCategoryReference({ ...current, ...changes }, key => tx.objectStore('expenseCategories').get(key))
+    await store.put(updated)
+    return { ...updated, created_at: new Date(updated.created_at) }
+  })
 }
 
 /**
@@ -782,30 +810,6 @@ export async function getHealthDataByDateRange(startDate: string, endDate: strin
 }
 
 // ============================================
-// ユーザーデータの一括操作
-// ============================================
-
-/**
- * ユーザーデータをすべてクリア
- * items, routines, routineLogs, dayTitles, presets, healthData, dailyActivities の各ストアを空にします。
- * クラウドバックアップからの復元前に呼び出すことで、既存データとの競合を防ぎます。
- */
-export async function clearUserData(): Promise<void> {
-  const db = await getDB()
-  const tx = db.transaction(['items', 'routines', 'routineLogs', 'dayTitles', 'presets', 'healthData', 'dailyActivities'], 'readwrite')
-  await Promise.all([
-    tx.objectStore('items').clear(),
-    tx.objectStore('routines').clear(),
-    tx.objectStore('routineLogs').clear(),
-    tx.objectStore('dayTitles').clear(),
-    tx.objectStore('presets').clear(),
-    tx.objectStore('healthData').clear(),
-    tx.objectStore('dailyActivities').clear(),
-    tx.done,
-  ])
-}
-
-// ============================================
 // CloudBackupConfigs（クラウドバックアップ設定）関連の操作
 // ============================================
 
@@ -926,4 +930,44 @@ export async function updateBackupHistory(history: BackupHistory): Promise<void>
 export async function deleteBackupHistory(id: string): Promise<void> {
   const db = await getDB()
   await db.delete('backupHistory', id)
+}
+
+export async function getExpenseCategories(): Promise<ExpenseCategory[]> {
+  const db = await getDB()
+  return sortCategories(await db.getAll('expenseCategories'))
+}
+
+/** リクエスト失敗や書き込み前の検証エラーでトランザクション全体を中止する。 */
+export async function commitTransaction<T>(
+  transaction: { done: Promise<void>, abort: () => void },
+  work: () => Promise<T>,
+): Promise<T> {
+  const settled = transaction.done.catch(() => {})
+  try {
+    const result = await work()
+    await transaction.done
+    return result
+  }
+  catch (error) {
+    try {
+      transaction.abort()
+    }
+    catch {
+      // リクエストエラーですでに中止された場合がある。
+    }
+    await settled
+    throw error
+  }
+}
+
+async function validateCategoryReference<T extends Item | Preset>(
+  record: T, getCategory: (id: string) => Promise<ExpenseCategory | undefined>,
+): Promise<T> {
+  if (record.type !== 'expense' || !record.categoryId) {
+    delete record.categoryId
+  }
+  else if (!await getCategory(record.categoryId)) {
+    throw new ExpenseCategoryError('選択した支出カテゴリが見つかりません')
+  }
+  return record
 }

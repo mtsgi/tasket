@@ -8,6 +8,7 @@ import { useLockStore } from '~/stores/lock'
 import { useHealthDataStore } from '~/stores/healthData'
 import PinInput from '~/components/shared/PinInput.vue'
 import PresetManager from '~/components/settings/PresetManager.vue'
+import ExpenseCategoryManager from '~/components/settings/ExpenseCategoryManager.vue'
 import { useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import {
@@ -915,6 +916,10 @@ function goBack() {
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="settings-section card">
+      <ExpenseCategoryManager />
     </section>
 
     <!-- プリセット管理 -->

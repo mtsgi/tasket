@@ -19,6 +19,7 @@ const tutorialStore = useTutorialStore()
 const streakStore = useStreakStore()
 const { setLocale } = useI18n()
 const isNative = isNativeApp()
+const categoryStore = useExpenseCategoriesStore()
 const initialized = ref(false)
 let checkInTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -86,6 +87,7 @@ if (import.meta.client && import.meta.env.PROD && !isNative && 'serviceWorker' i
 
 // 初期化時に設定を読み込む
 onMounted(async () => {
+  void categoryStore.fetchCategories().catch(error => console.error('支出カテゴリの読み込みに失敗しました:', error))
   await settingsStore.loadSettings()
   await lockStore.loadSettings()
   await tutorialStore.loadTutorialState()

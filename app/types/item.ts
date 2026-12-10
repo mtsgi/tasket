@@ -6,6 +6,17 @@
  */
 export type ItemType = 'todo' | 'expense' | 'income'
 
+export interface ExpenseCategory {
+  id: string
+  name: string
+  color: string
+  icon: string
+  order: number
+  defaultName?: string
+}
+
+export type ExpenseCategoryChartType = 'doughnut' | 'bar'
+
 /** 実効日付ごとの初回利用履歴 */
 export interface DailyActivity {
   date: string
@@ -22,6 +33,7 @@ export interface Item {
   title: string // アイテム名
   amount: number // 金額（TODOの場合は0）
   type: ItemType // アイテムの種別
+  categoryId?: string // 支出カテゴリのID
   is_completed: boolean // 完了状態
   is_important: boolean // 重要フラグ（TODOで使用）
   scheduled_at: Date // 予定日時
@@ -140,6 +152,7 @@ export interface Preset {
   title: string // プリセット名（アイテム名）
   time: string // 時刻（HH:mm形式）
   type: ItemType // アイテムの種別
+  categoryId?: string // 支出カテゴリのID
   amount: number // 金額（TODOの場合は0）
   notes: string // 備考
   created_at: Date // 作成日時
@@ -375,6 +388,7 @@ export interface AppSettings {
 
   // 収支推移グラフ設定
   expenseChartSettings?: ExpenseChartSettings
+  expenseCategoryChartType?: ExpenseCategoryChartType
 
   updated_at: Date // 更新日時
 }

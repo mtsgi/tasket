@@ -56,6 +56,7 @@ interface Item {
   title: string        // アイテム名
   amount: number       // 金額（TODOの場合は0）
   type: 'todo' | 'expense' | 'income'  // 種別
+  categoryId?: string // 支出カテゴリのID
   is_completed: boolean // 完了状態
   scheduled_at: Date   // 予定日時
   executed_at: Date | null  // 実行日時
@@ -64,6 +65,13 @@ interface Item {
   mealLog?: MealLog    // 食事ログデータ（TODOの場合のみ）
 }
 ```
+
+### 支出カテゴリとバックアップ
+
+- IndexedDB v10で `expenseCategories` を追加し、アップグレードトランザクションで初期カテゴリを登録します。既存の `items` と `presets` はそのまま開き、`categoryId` がなければ未分類です。通常の読み込み時には、カテゴリが空でも再登録しません。
+- カテゴリを削除・移行する際は `expenseCategories`、`items`、`presets` を同一の書き込みトランザクションで扱います。支出とプリセットの通常保存も参照先をトランザクション内で検証します。
+- バックアップのv10形式はJSON・クラウドともに `expenseCategories` と `presets` を含みます。取り込みは `backupData.ts` の検証とトランザクションを共有します。グラフ形式は `appSettings.expenseCategoryChartType` に保存します。旧形式の支出は未分類で読み込みます。
+- 月次・年次のカテゴリ内訳は `items` ストアの日付変更線を反映した期間を使い、同じ期間の収支サマリー・タイトルランキング・収支グラフと計上範囲を揃えます。
 
 ### MealLog (食事ログ)
 

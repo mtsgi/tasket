@@ -4,7 +4,8 @@
  */
 import { defineStore } from 'pinia'
 import { getAppSettings, saveAppSettings } from '~/utils/db'
-import type { ExpenseChartSettings, HealthConnectSettings } from '~/types/item'
+import { categoryChartType } from '~/utils/expenseCategories'
+import type { ExpenseChartSettings, HealthConnectSettings, ExpenseCategoryChartType } from '~/types/item'
 
 export interface CalendarDisplaySettings {
   showExpense: boolean // 支出合計の表示/非表示
@@ -71,6 +72,7 @@ export const useSettingsStore = defineStore('settings', {
         balance: true, // デフォルトは残高を表示
       },
     } as ExpenseChartSettings,
+    expenseCategoryChartType: 'doughnut' as ExpenseCategoryChartType,
     height: undefined as number | undefined, // 身長（cm）- BMI計算に使用
     backgroundImageUrl: null as string | null, // Fileオブジェクトから生成されたURL
     mediaQueryListener: null as ((e: MediaQueryListEvent) => void) | null, // システムダークモード検知用リスナー
@@ -104,6 +106,7 @@ export const useSettingsStore = defineStore('settings', {
     async loadSettings() {
       try {
         const settings = await getAppSettings()
+        this.expenseCategoryChartType = categoryChartType(settings?.expenseCategoryChartType)
         if (settings) {
           this.darkMode = settings.darkMode ?? false
           this.darkModeSync = settings.darkModeSync ?? false
@@ -173,7 +176,7 @@ export const useSettingsStore = defineStore('settings', {
     /**
      * 設定をIndexedDBに保存
      */
-    async saveSettings() {
+    async saveSettings(expenseCategoryChartType?: ExpenseCategoryChartType) {
       try {
         // 既存の設定を取得
         const existingSettings = await getAppSettings()
@@ -203,11 +206,13 @@ export const useSettingsStore = defineStore('settings', {
             chartType: this.expenseChartSettings.chartType,
             visibleDatasets: { ...this.expenseChartSettings.visibleDatasets },
           }, // reactive proxyをplain objectに変換
+          ...(expenseCategoryChartType ? { expenseCategoryChartType } : {}),
           height: this.height,
           updated_at: new Date(),
         })
       }
       catch (e) {
+        if (expenseCategoryChartType) throw e
         console.error('設定の保存に失敗しました:', e)
       }
     },
@@ -320,6 +325,11 @@ export const useSettingsStore = defineStore('settings', {
      * 身長の設定
      * @param height - 身長（cm）
      */
+    async setExpenseCategoryChartType(value: ExpenseCategoryChartType) {
+      await this.saveSettings(value)
+      this.expenseCategoryChartType = value
+    },
+
     async setHeight(height: number | undefined) {
       this.height = height
       await this.saveSettings()

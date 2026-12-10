@@ -199,6 +199,7 @@ describe('useItemsStore', () => {
         const store = useItemsStore()
         const item = createItem({ id: 'item-1', title: '古いタイトル' })
         store.items = [item]
+        vi.mocked(updateItem).mockResolvedValueOnce({ ...item, title: '新しいタイトル' })
 
         const result = await store.updateItemById('item-1', { title: '新しいタイトル' })
 
@@ -219,7 +220,12 @@ describe('useItemsStore', () => {
     describe('toggleComplete', () => {
       it('完了状態を切り替える', async () => {
         const store = useItemsStore()
-        store.items = [createItem({ id: 'item-1', is_completed: false })]
+        const { updateItem } = await import('~/utils/db')
+        const item = createItem({ id: 'item-1', is_completed: false })
+        store.items = [item]
+        vi.mocked(updateItem)
+          .mockResolvedValueOnce({ ...item, is_completed: true })
+          .mockResolvedValueOnce({ ...item, is_completed: false })
 
         await store.toggleComplete('item-1')
         expect(store.items[0]!.is_completed).toBe(true)
@@ -232,7 +238,10 @@ describe('useItemsStore', () => {
     describe('toggleImportant', () => {
       it('重要フラグを切り替える', async () => {
         const store = useItemsStore()
-        store.items = [createItem({ id: 'item-1', is_important: false })]
+        const { updateItem } = await import('~/utils/db')
+        const item = createItem({ id: 'item-1', is_important: false })
+        store.items = [item]
+        vi.mocked(updateItem).mockResolvedValueOnce({ ...item, is_important: true })
 
         await store.toggleImportant('item-1')
         expect(store.items[0]!.is_important).toBe(true)
