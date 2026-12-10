@@ -5,6 +5,7 @@
  */
 import { usePresetsStore } from '~/stores/presets'
 import type { Preset } from '~/types/item'
+import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import PresetFormModal from './PresetFormModal.vue'
 
 const presetsStore = usePresetsStore()
@@ -52,6 +53,7 @@ async function handleSavePreset(data: {
   type: 'todo' | 'expense' | 'income'
   amount: number
   notes: string
+  categoryId?: string
 }) {
   try {
     if (editingPreset.value) {
@@ -66,7 +68,7 @@ async function handleSavePreset(data: {
   }
   catch (error) {
     console.error('プリセットの保存に失敗しました:', error)
-    alert(t('プリセットの保存に失敗しました'))
+    alert(t(error instanceof ExpenseCategoryError ? error.i18nKey : 'プリセットの保存に失敗しました'))
   }
 }
 

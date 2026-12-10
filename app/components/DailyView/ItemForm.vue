@@ -4,6 +4,9 @@
  * 新規アイテム（TODO、支出、収入）を作成するためのフォームを提供
  */
 import type { ItemType } from '~/types/item'
+import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
+import { parseDate } from '~/utils/dateHelpers'
+import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { clearMealLogRefs } from '~/utils/mealLog'
 import { applyMealAiEstimationToRefs, type MealAiNutritionEstimation } from '~/utils/mealAi'
@@ -16,6 +19,8 @@ const props = defineProps<{
 const itemsStore = useItemsStore()
 const presetsStore = usePresetsStore()
 const settingsStore = useSettingsStore()
+const { t } = useI18n()
+const categoryError = ref('')
 
 // フォームの状態
 const title = ref('')
@@ -24,6 +29,16 @@ const type = ref<ItemType>('todo')
 const time = ref('12:00')
 const notes = ref('')
 const isImportant = ref(false)
+
+const scheduledAt = computed(() => {
+  const [hours = 0, minutes = 0] = time.value.split(':').map(Number)
+  const date = parseDate(props.date)
+  // 変更線より前の時刻は実効日付の翌日に保存する。
+  if (hours < settingsStore.dateChangeLine) date.setDate(date.getDate() + 1)
+  date.setHours(hours, minutes, 0, 0)
+  return date
+})
+const { category, preset: presetCategory, changes: categoryChanges, reset: resetCategory } = useExpenseCategoryAssignment(title, type, scheduledAt)
 
 // 食事ログの状態
 const showMealLog = ref(false)
@@ -86,6 +101,7 @@ function selectPreset(presetId: string) {
     type.value = preset.type
     amount.value = preset.amount
     notes.value = preset.notes
+    presetCategory.value = preset.categoryId
     showPresetDropdown.value = false
   }
 }
@@ -203,21 +219,7 @@ async function handleSubmit() {
 
   isSubmitting.value = true
   try {
-    const timeParts = time.value.split(':').map(Number)
-    const hours = timeParts[0] ?? 0
-    const minutes = timeParts[1] ?? 0
-    const dateChangeLine = settingsStore.dateChangeLine
-
-    // 日付変更線より前の時刻の場合、翌日の日付を使用
-    // 例: 日付変更線が4時で、2時のアイテムを作成する場合
-    // 12月12日のビューで作成すると、実際には12月13日の2時として保存される
-    // （12月12日の実効範囲は12日4:00〜13日3:59なので、2時は13日分）
-    const scheduledAt = new Date(props.date)
-    if (hours < dateChangeLine) {
-      scheduledAt.setDate(scheduledAt.getDate() + 1)
-    }
-    scheduledAt.setHours(hours, minutes, 0, 0)
-
+    categoryError.value = ''
     // 食事ログデータ
     const mealLogData = showMealLog.value
       ? {
@@ -234,7 +236,8 @@ async function handleSubmit() {
       title: title.value.trim(),
       amount: type.value === 'todo' ? 0 : amount.value,
       type: type.value,
-      scheduled_at: scheduledAt,
+      scheduled_at: scheduledAt.value,
+      ...categoryChanges(),
       notes: notes.value.trim(),
       mealLog: mealLogData,
       photos: albumPhotos.value.length > 0 ? albumPhotos.value : undefined,
@@ -243,6 +246,7 @@ async function handleSubmit() {
 
     // フォームをリセット（種別と時刻はリセットしない）
     title.value = ''
+    resetCategory()
     amount.value = 0
     notes.value = ''
     isImportant.value = false
@@ -258,6 +262,11 @@ async function handleSubmit() {
     showMealLog.value = false
     // アルバム写真もリセット
     albumPhotos.value = []
+  }
+  catch (error) {
+    if (!(error instanceof ExpenseCategoryError)) throw error
+    categoryError.value = t(error.i18nKey)
+    await useExpenseCategoriesStore().fetchCategories()
   }
   finally {
     isSubmitting.value = false
@@ -398,6 +407,18 @@ async function handleSubmit() {
           <span>{{ $t('重要') }}</span>
         </label>
       </div>
+
+      <ExpenseCategorySelect
+        v-if="type === 'expense'"
+        v-model="category"
+        class="form-group"
+      />
+      <p
+        v-if="categoryError"
+        role="alert"
+      >
+        {{ categoryError }}
+      </p>
 
       <!-- 食事ログセクション（TODOまたは支出の場合のみ表示） -->
       <div

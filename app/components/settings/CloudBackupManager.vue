@@ -5,6 +5,7 @@
  */
 import { useCloudBackupStore } from '~/stores/cloudBackup'
 import { DailyActivityParseError } from '~/utils/streak'
+import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import type { CloudBackupConfig, CloudProvider } from '~/types/cloudBackup'
 import ProviderSetupManual from './ProviderSetupManual.vue'
 
@@ -252,7 +253,7 @@ async function restore() {
     showRestoreModal.value = false
   }
   catch (e) {
-    const message = e instanceof DailyActivityParseError
+    const message = e instanceof DailyActivityParseError || e instanceof ExpenseCategoryError
       ? t(e.i18nKey)
       : t('復元に失敗しました')
     showNotification('error', message)

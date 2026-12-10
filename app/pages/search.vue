@@ -5,9 +5,14 @@
  */
 import ItemCard from '~/components/shared/ItemCard.vue'
 import type { Item, ItemType } from '~/types/item'
+import { categoryName, matchesCategory } from '~/utils/expenseCategories'
 
 const router = useRouter()
 const itemsStore = useItemsStore()
+const categories = useExpenseCategoriesStore()
+const { t } = useI18n()
+const categoryFilter = ref('')
+const categoryFilterId = useId()
 
 // 検索キーワード
 const searchKeyword = ref('')
@@ -24,7 +29,7 @@ const dateRangeEnd = ref('')
 
 // 検索条件が入力されているかどうか
 const hasSearchCriteria = computed(() => {
-  return !!(searchKeyword.value || selectedType.value || dateRangeStart.value || dateRangeEnd.value || mealLogFilter.value !== 'all')
+  return !!(searchKeyword.value || selectedType.value || dateRangeStart.value || dateRangeEnd.value || mealLogFilter.value !== 'all' || categoryFilter.value)
 })
 
 // 検索結果
@@ -67,6 +72,12 @@ const searchResults = computed(() => {
   }
   else if (mealLogFilter.value === 'without') {
     results = results.filter(item => !item.mealLog)
+  }
+
+  const filter = categoryFilter.value
+  if (filter) {
+    const categoryId = filter === 'unclassified' ? undefined : filter.slice('category:'.length)
+    results = results.filter(item => matchesCategory(item, categoryId))
   }
 
   return results
@@ -181,6 +192,28 @@ onMounted(() => {
             {{ $t('収入') }}
           </button>
         </div>
+      </div>
+
+      <div class="form-group">
+        <label :for="categoryFilterId">{{ t('支出カテゴリ') }}</label>
+        <UiSelect
+          :id="categoryFilterId"
+          v-model="categoryFilter"
+        >
+          <option value="">
+            {{ t('すべて') }}
+          </option>
+          <option value="unclassified">
+            {{ t('未分類') }}
+          </option>
+          <option
+            v-for="category in categories.categories"
+            :key="category.id"
+            :value="`category:${category.id}`"
+          >
+            {{ categoryName(category, t) }}
+          </option>
+        </UiSelect>
       </div>
 
       <div class="form-group">

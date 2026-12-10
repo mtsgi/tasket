@@ -8,6 +8,7 @@ import { useItemsStore } from '~/stores/items'
 import { formatTime, formatDisplayDate } from '~/utils/dateHelpers'
 import { formatCurrency } from '~/utils/formatters'
 import ItemEditModal from '~/components/shared/ItemEditModal.vue'
+import ExpenseCategoryBadge from '~/components/shared/ExpenseCategoryBadge.vue'
 
 const props = defineProps<{
   item: Item
@@ -26,6 +27,10 @@ function handleClick() {
 }
 
 const itemsStore = useItemsStore()
+const categories = useExpenseCategoriesStore()
+const category = computed(() => props.item.type === 'expense' && props.item.categoryId
+  ? categories.byId.get(props.item.categoryId)
+  : undefined)
 
 const showEditModal = ref(false)
 
@@ -152,6 +157,10 @@ const executionStatus = computed(() => {
       <h3 class="title">
         {{ item.title }}
       </h3>
+      <ExpenseCategoryBadge
+        v-if="category"
+        :category="category"
+      />
       <!-- 備考がある場合表示 -->
       <p
         v-if="item.notes"

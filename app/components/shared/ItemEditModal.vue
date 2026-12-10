@@ -6,7 +6,9 @@
 import type { Item, ItemType } from '~/types/item'
 import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { useItemsStore } from '~/stores/items'
-import { formatDate, formatYearMonth } from '~/utils/dateHelpers'
+import { formatDate, formatYearMonth, parseDate } from '~/utils/dateHelpers'
+import { ExpenseCategoryError } from '~/utils/expenseCategories'
+import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
 import { clearMealLogRefs } from '~/utils/mealLog'
 import { applyMealAiEstimationToRefs, type MealAiNutritionEstimation } from '~/utils/mealAi'
 import { ALBUM_MAX_PHOTOS } from '~/utils/constants'
@@ -21,6 +23,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const itemsStore = useItemsStore()
+const settings = useSettingsStore()
 
 // フォームの状態
 const title = ref(props.item.title)
@@ -32,6 +35,15 @@ const time = ref(
 const date = ref(formatDate(props.item.scheduled_at))
 const notes = ref(props.item.notes || '')
 const isImportant = ref(props.item.is_important ?? false)
+const categoryError = ref('')
+
+const scheduledAt = computed(() => {
+  const [hours = 0, minutes = 0] = (time.value || '00:00').split(':').map(Number)
+  const value = parseDate(date.value)
+  value.setHours(hours, minutes, 0, 0)
+  return value
+})
+const { category, changes: categoryChanges } = useExpenseCategoryAssignment(title, type, scheduledAt, props.item)
 
 // 実行時刻（任意）
 const executedTime = ref(
@@ -79,20 +91,14 @@ async function handleSubmit() {
 
   isSubmitting.value = true
   try {
-    // 入力時刻の安全なパース（未入力時は 00:00 を使用）
-    const [hoursStr, minutesStr] = (time.value ? time.value.split(':') : ['00', '00'])
-    const hours = Number(hoursStr ?? '0')
-    const minutes = Number(minutesStr ?? '0')
-    const scheduledAt = new Date(date.value)
-    scheduledAt.setHours(hours, minutes, 0, 0)
-
+    categoryError.value = ''
     // 実行時刻が設定されている場合のみ変換
     let executedAt: Date | null = null
     if (executedTime.value) {
       const [execHoursStr, execMinutesStr] = executedTime.value.split(':')
       const execHours = Number(execHoursStr ?? '0')
       const execMinutes = Number(execMinutesStr ?? '0')
-      executedAt = new Date(date.value)
+      executedAt = parseDate(date.value)
       executedAt.setHours(execHours, execMinutes, 0, 0)
     }
 
@@ -112,7 +118,8 @@ async function handleSubmit() {
       title: title.value.trim(),
       amount: type.value === 'todo' ? 0 : amount.value,
       type: type.value,
-      scheduled_at: scheduledAt,
+      scheduled_at: scheduledAt.value,
+      ...categoryChanges(),
       executed_at: executedAt,
       notes: notes.value.trim(),
       mealLog: mealLogData,
@@ -121,6 +128,11 @@ async function handleSubmit() {
     })
 
     emit('close')
+  }
+  catch (error) {
+    if (!(error instanceof ExpenseCategoryError)) throw error
+    categoryError.value = t(error.i18nKey)
+    await useExpenseCategoriesStore().fetchCategories()
   }
   finally {
     isSubmitting.value = false
@@ -244,6 +256,7 @@ function applyCalculatedAmount(value: number) {
 <template>
   <UiModal
     :show="true"
+    :dark="settings.darkMode"
     :title="$t('アイテムを編集')"
     @close="emit('close')"
   >
@@ -367,6 +380,18 @@ function applyCalculatedAmount(value: number) {
           <span>{{ $t('重要') }}</span>
         </label>
       </div>
+
+      <ExpenseCategorySelect
+        v-if="type === 'expense'"
+        v-model="category"
+        class="form-group"
+      />
+      <p
+        v-if="categoryError"
+        role="alert"
+      >
+        {{ categoryError }}
+      </p>
 
       <!-- 食事ログセクション（TODOまたは支出の場合のみ表示） -->
       <div

@@ -34,7 +34,12 @@ function handleOverlayClick(event: MouseEvent) {
         :class="{ 'dark-mode': dark }"
         @click="handleOverlayClick"
       >
-        <div class="ui-modal">
+        <div
+          class="ui-modal"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="title"
+        >
           <header
             v-if="title || $slots.header"
             class="ui-modal__header"
@@ -45,7 +50,7 @@ function handleOverlayClick(event: MouseEvent) {
             <UiButton
               variant="secondary"
               icon
-              aria-label="閉じる"
+              :aria-label="$t('閉じる')"
               @click="emit('close')"
             >
               <Icon name="mdi:close" />

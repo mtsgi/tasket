@@ -1,5 +1,5 @@
 /**
- * IndexedDB 接続管理および v8 → v9 マイグレーション統合テスト
+ * IndexedDB 接続管理および v8 → v10 マイグレーション統合テスト
  * fake-indexeddb を使用して実際の IndexedDB ライフサイクルを検証する
  */
 import 'fake-indexeddb/auto'
@@ -21,11 +21,12 @@ async function resetIndexedDB(dbName: string) {
 }
 
 /** v8 相当のスキーマとデータを投入した DB を作成して閉じる */
-async function seedVersion8DB(dbName: string): Promise<void> {
+async function seedVersion8DB(dbName: string, version = 8): Promise<void> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(dbName, 8)
+    const req = indexedDB.open(dbName, version)
     req.onupgradeneeded = () => {
       const database = req.result
+      if (version >= 9) database.createObjectStore('dailyActivities', { keyPath: 'date' })
       const itemsStore = database.createObjectStore('items', { keyPath: 'id' })
       itemsStore.createIndex('by-scheduled-at', 'scheduled_at')
       itemsStore.createIndex('by-type', 'type')
@@ -144,7 +145,7 @@ async function seedVersion8DB(dbName: string): Promise<void> {
   db.close()
 }
 
-describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
+describe('IndexedDB 接続管理と v8 → v10 マイグレーション', () => {
   beforeEach(async () => {
     const dbMod = await loadDBModule()
     dbMod.closeDB()
@@ -158,13 +159,15 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
     await resetIndexedDB(dbMod.DB_NAME)
   })
 
-  it('既存の v8 データをすべて保持したまま v9 へ移行でき、dailyActivities を利用できる', async () => {
+  it('既存の v8 データをすべて保持したまま v10 へ移行でき、dailyActivities を利用できる', async () => {
     const dbMod = await loadDBModule()
     await seedVersion8DB(dbMod.DB_NAME)
 
     const db = await dbMod.getDB()
-    expect(db.version).toBe(9)
+    expect(db.version).toBe(10)
     expect(db.objectStoreNames.contains('dailyActivities')).toBe(true)
+    expect(db.objectStoreNames.contains('expenseCategories')).toBe(true)
+    expect(await dbMod.getExpenseCategories()).toHaveLength(8)
 
     const [items, dayTitles, routines, routineLogs, presets, appSettings, healthData, configs, histories] = await Promise.all([
       dbMod.getAllItems(),
@@ -212,6 +215,36 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
     expect(await dbMod.getAllDailyActivities()).toHaveLength(1)
   })
 
+  it('v9 の支出・プリセット・利用履歴をそのまま保持してカテゴリだけを追加する', async () => {
+    const dbMod = await loadDBModule()
+    await seedVersion8DB(dbMod.DB_NAME, 9)
+    const old = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(dbMod.DB_NAME, 9)
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+    const snapshot = await new Promise<Record<string, unknown[]>>((resolve, reject) => {
+      const tx = old.transaction([...old.objectStoreNames], 'readwrite')
+      tx.objectStore('dailyActivities').put({ date: '2025-12-15', firstOpenedAt: new Date('2025-12-15T08:00:00Z'), dateChangeLine: 4 })
+      const data: Record<string, unknown[]> = {}
+      for (const name of old.objectStoreNames) {
+        const request = tx.objectStore(name).getAll()
+        request.onsuccess = () => {
+          data[name] = request.result
+        }
+      }
+      tx.oncomplete = () => resolve(data)
+      tx.onabort = () => reject(tx.error)
+    })
+    old.close()
+    const upgraded = await dbMod.getDB()
+    for (const name of upgraded.objectStoreNames) {
+      if (name !== 'expenseCategories') expect(await upgraded.getAll(name)).toEqual(snapshot[name])
+    }
+    expect((await dbMod.getAllItems()).every(item => item.categoryId === undefined)).toBe(true)
+    expect(await dbMod.getExpenseCategories()).toHaveLength(8)
+  })
+
   it('他タブにより DB アップグレードがブロックされた場合に通知し、解放後に解除して移行完了する', async () => {
     const dbMod = await loadDBModule()
     await seedVersion8DB(dbMod.DB_NAME)
@@ -238,7 +271,7 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
       // 他タブを閉じると自動でアップグレードが進行・完了する
       blockingConn.close()
       const db = await upgradePromise
-      expect(db.version).toBe(9)
+      expect(db.version).toBe(10)
       expect(dbMod.isDBUpgradeBlocked()).toBe(false)
       expect(blockedEvents).toEqual([true, false])
     }
@@ -250,13 +283,13 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
 
   it('blocking 発火時に既存接続を閉じてキャッシュをリセットし、他タブのアップグレードを妨げない', async () => {
     const dbMod = await loadDBModule()
-    const v9Db = await dbMod.getDB()
-    const closeSpy = vi.spyOn(v9Db, 'close')
+    const activeDb = await dbMod.getDB()
+    const closeSpy = vi.spyOn(activeDb, 'close')
 
-    // 別タブがより新しいバージョン (v10) を開こうとする状況を再現
-    const v10Db = await new Promise<IDBDatabase>((resolve, reject) => {
+    // 別タブがより新しいバージョン を開こうとする状況を再現
+    const nextDb = await new Promise<IDBDatabase>((resolve, reject) => {
       let blocked = false
-      const req = indexedDB.open(dbMod.DB_NAME, 10)
+      const req = indexedDB.open(dbMod.DB_NAME, dbMod.DB_VERSION + 1)
       req.onblocked = () => {
         blocked = true
       }
@@ -268,7 +301,7 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
     })
 
     expect(closeSpy).toHaveBeenCalledTimes(1)
-    v10Db.close()
+    nextDb.close()
   })
 
   it('terminated 発火後にキャッシュがリセットされ、次回の getDB() で再接続できる', async () => {
@@ -294,15 +327,15 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
 
     const secondDb = await dbMod.getDB()
     expect(secondDb).not.toBe(firstDb)
-    expect(secondDb.version).toBe(9)
+    expect(secondDb.version).toBe(10)
   })
 
   it('接続失敗後にキャッシュがクリアされ、再試行で接続できる', async () => {
     const dbMod = await loadDBModule()
 
-    // 実際の VersionError を発生させるため一時的に v10 DB を作成
+    // 実際の VersionError を発生させるため一時的に新しいバージョンの DB を作成
     const futureDb = await new Promise<IDBDatabase>((resolve, reject) => {
-      const req = indexedDB.open(dbMod.DB_NAME, 10)
+      const req = indexedDB.open(dbMod.DB_NAME, dbMod.DB_VERSION + 1)
       req.onsuccess = () => resolve(req.result)
       req.onerror = () => reject(req.error)
     })
@@ -314,7 +347,7 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
     // 失敗要因を解消するとキャッシュが残らず再試行で接続できる
     await resetIndexedDB(dbMod.DB_NAME)
     const db = await dbMod.getDB()
-    expect(db.version).toBe(9)
+    expect(db.version).toBe(10)
   })
 
   it('deleteDB() は他タブでブロックされた場合に成功扱いにせず、解放後に実際の削除を完了する', async () => {
@@ -334,7 +367,7 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
 
     // 別タブの未クローズ接続を再現
     const otherTabConn = await new Promise<IDBDatabase>((resolve, reject) => {
-      const req = indexedDB.open(dbMod.DB_NAME, 9)
+      const req = indexedDB.open(dbMod.DB_NAME, dbMod.DB_VERSION)
       req.onsuccess = () => resolve(req.result)
       req.onerror = () => reject(req.error)
     })
@@ -366,7 +399,7 @@ describe('IndexedDB 接続管理と v8 → v9 マイグレーション', () => {
     }
   })
 
-  it('v9 DBで睡眠セッション（sleepSessions）・Health Connect同期メタデータ・利用履歴を同時に永続化・取得できる', async () => {
+  it('v10 DBで睡眠セッション（sleepSessions）・Health Connect同期メタデータ・利用履歴を同時に永続化・取得できる', async () => {
     const dbMod = await loadDBModule()
     const sleepSessions = [
       { startTime: '2026-10-06T14:30:00.000Z', endTime: '2026-10-06T22:00:00.000Z' },

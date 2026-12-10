@@ -100,12 +100,14 @@ export const usePresetsStore = defineStore('presets', {
       type: ItemType
       amount?: number
       notes?: string
+      categoryId?: string
     }) {
       const newPreset: Preset = {
         id: uuidv4(),
         title: data.title,
         time: data.time,
         type: data.type,
+        ...(data.type === 'expense' && data.categoryId ? { categoryId: data.categoryId } : {}),
         amount: data.amount || 0,
         notes: data.notes || '',
         created_at: new Date(),
@@ -122,14 +124,12 @@ export const usePresetsStore = defineStore('presets', {
      * @returns 更新されたプリセット、または見つからない場合はnull
      */
     async updatePresetById(id: string, data: Partial<Omit<Preset, 'id' | 'created_at'>>) {
+      if (!this.presets.some(preset => preset.id === id)) return null
+      const updatedPreset = await updatePreset(id, data)
+      if (!updatedPreset) return null
       const index = this.presets.findIndex(preset => preset.id === id)
-      if (index !== -1) {
-        const updatedPreset = { ...this.presets[index], ...data } as Preset
-        await updatePreset(updatedPreset)
-        this.presets[index] = updatedPreset
-        return updatedPreset
-      }
-      return null
+      if (index !== -1) this.presets[index] = updatedPreset
+      return updatedPreset
     },
 
     /**

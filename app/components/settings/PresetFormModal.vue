@@ -4,6 +4,7 @@
  * プリセットの作成と編集を行うためのフォームを提供
  */
 import type { ItemType, Preset } from '~/types/item'
+import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
 
 const props = defineProps<{
   show: boolean
@@ -18,6 +19,7 @@ const emit = defineEmits<{
     type: ItemType
     amount: number
     notes: string
+    categoryId?: string
   }]
 }>()
 
@@ -27,6 +29,8 @@ const time = ref('12:00')
 const type = ref<ItemType>('todo')
 const amount = ref(0)
 const notes = ref('')
+const category = ref('')
+const settings = useSettingsStore()
 
 // プリセットが渡された場合は編集モード
 const isEditMode = computed(() => !!props.preset)
@@ -34,6 +38,7 @@ const isEditMode = computed(() => !!props.preset)
 // モーダルが開かれたときにプリセットの値をフォームに反映
 watch(() => props.show, (show) => {
   if (show) {
+    category.value = props.preset?.categoryId ?? ''
     if (props.preset) {
       // 編集モード：プリセットの値をフォームに設定
       title.value = props.preset.title
@@ -72,6 +77,9 @@ function handleSubmit() {
     type: type.value,
     amount: type.value === 'todo' ? 0 : amount.value,
     notes: notes.value.trim(),
+    ...(type.value === 'expense' && (category.value !== (props.preset?.categoryId ?? '') || !props.preset)
+      ? { categoryId: category.value || undefined }
+      : {}),
   })
 }
 
@@ -86,6 +94,7 @@ function handleClose() {
 <template>
   <UiModal
     :show="show"
+    :dark="settings.darkMode"
     :title="isEditMode ? 'プリセットを編集' : '新規プリセット'"
     @close="handleClose"
   >
@@ -166,6 +175,12 @@ function handleClose() {
       </div>
 
       <!-- 備考 -->
+      <ExpenseCategorySelect
+        v-if="type === 'expense'"
+        v-model="category"
+        class="form-group"
+      />
+
       <div class="form-group">
         <label for="preset-notes">備考（任意）</label>
         <textarea

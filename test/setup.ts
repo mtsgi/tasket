@@ -69,11 +69,11 @@ vi.mock('~/utils/db', () => ({
   deleteBackupHistory: vi.fn().mockResolvedValue(undefined),
 
   // ユーザーデータ一括操作
-  clearUserData: vi.fn().mockResolvedValue(undefined),
+  getExpenseCategories: vi.fn().mockResolvedValue([]),
 
   // DB接続
   DB_NAME: 'tasket-db',
-  DB_VERSION: 9,
+  DB_VERSION: 10,
   getDB: vi.fn(),
   closeDB: vi.fn(),
   deleteDB: vi.fn().mockResolvedValue(undefined),

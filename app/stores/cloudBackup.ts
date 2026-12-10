@@ -15,16 +15,13 @@ import {
   updateBackupHistory,
 } from '~/utils/db'
 import { encrypt } from '~/utils/encryption'
-import { parseDailyActivities } from '~/utils/streak'
+import { applyBackupData, createBackupData, prepareBackupData } from '~/utils/backupData'
 import { useStreakStore } from '~/stores/streak'
 import { S3CompatibleAdapter } from '~/utils/cloudAdapters/S3CompatibleAdapter'
 import { WebDAVAdapter } from '~/utils/cloudAdapters/WebDAVAdapter'
 import { DropboxAdapter } from '~/utils/cloudAdapters/DropboxAdapter'
 import { AzureBlobAdapter } from '~/utils/cloudAdapters/AzureBlobAdapter'
 import type { BaseCloudAdapter } from '~/utils/cloudAdapters/BaseCloudAdapter'
-
-// バックアップデータのバージョン（データベースバージョンと一致させる）
-const BACKUP_DATA_VERSION = 9
 
 export const useCloudBackupStore = defineStore('cloudBackup', {
   /**
@@ -290,54 +287,7 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
         await this.fetchHistories()
 
         try {
-          // データをエクスポート形式で取得
-          const itemsStore = useItemsStore()
-          await itemsStore.fetchItems()
-
-          const { getAllRoutines, getAllRoutineLogs, getAllDayTitles, getAllAppSettings, getAllHealthData, getAllDailyActivities } = await import('~/utils/db')
-          const routines = await getAllRoutines()
-          const routineLogs = await getAllRoutineLogs()
-          const dayTitles = await getAllDayTitles()
-          const appSettings = await getAllAppSettings()
-          const healthData = await getAllHealthData()
-          const dailyActivities = await getAllDailyActivities()
-
-          const backupData = {
-            version: BACKUP_DATA_VERSION,
-            exportedAt: new Date().toISOString(),
-            dailyActivities: dailyActivities.map(activity => ({
-              ...activity,
-              firstOpenedAt: activity.firstOpenedAt.toISOString(),
-            })),
-            items: itemsStore.items.map(item => ({
-              ...item,
-              scheduled_at: item.scheduled_at.toISOString(),
-              executed_at: item.executed_at ? item.executed_at.toISOString() : null,
-              created_at: item.created_at.toISOString(),
-              mealLog: item.mealLog,
-            })),
-            routines: routines.map(routine => ({
-              ...routine,
-              created_at: routine.created_at.toISOString(),
-            })),
-            routineLogs: routineLogs.map(log => ({
-              ...log,
-              completed_at: log.completed_at ? log.completed_at.toISOString() : null,
-            })),
-            dayTitles: dayTitles.map(dt => ({
-              ...dt,
-              created_at: dt.created_at.toISOString(),
-            })),
-            appSettings: appSettings.map(settings => ({
-              ...settings,
-              updated_at: settings.updated_at.toISOString(),
-            })),
-            healthData: healthData.map(data => ({
-              ...data,
-              created_at: data.created_at.toISOString(),
-              updated_at: data.updated_at.toISOString(),
-            })),
-          }
+          const backupData = await createBackupData()
 
           // クラウドにアップロード
           const adapter = this.getAdapter(config)
@@ -350,7 +300,7 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
           // 履歴を更新
           history.status = 'success'
           history.size = size
-          history.itemCount = itemsStore.items.length
+          history.itemCount = backupData.items.length
           history.remotePath = remotePath
           await updateBackupHistory(history)
 
@@ -395,117 +345,27 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
 
         // クラウドからダウンロード
         const adapter = this.getAdapter(config)
-        const data = await adapter.download(remotePath)
-        const dailyActivities = parseDailyActivities(data.dailyActivities)
+        const data = prepareBackupData(await adapter.download(remotePath))
 
-        // 復元中は自動チェックインを抑止し、完了後に履歴を再取得・再判定する
+        // 復元中は自動チェックインを抑止し、コミット後に最新の状態を読み込む。
         const streakStore = useStreakStore()
         await streakStore.runWithAutoCheckInSuspended(async () => {
+          await applyBackupData(data, 'replace')
           streakStore.showDailyModal = false
-
-          // 既存のユーザーデータをクリア（競合を防ぐため復元前に削除）
-          const { clearUserData, addItem, addRoutine, saveRoutineLog, saveAppSettings, saveHealthData, saveDailyActivity } = await import('~/utils/db')
-          await clearUserData()
-          for (const activity of dailyActivities) await saveDailyActivity(activity)
-
-          // データをインポート
-          const itemsStore = useItemsStore()
-          const routinesStore = useRoutinesStore()
-          const dayTitlesStore = useDayTitlesStore()
-          const settingsStore = useSettingsStore()
-          const lockStore = useLockStore()
-          const tutorialStore = useTutorialStore()
-
-          // アイテムをインポート（完了状態・実行日時・IDなどを含む全フィールドを復元）
-          for (const itemData of data.items) {
-            await addItem({
-              id: itemData.id,
-              title: itemData.title,
-              amount: itemData.amount,
-              type: itemData.type,
-              is_completed: itemData.is_completed ?? false,
-              is_important: itemData.is_important ?? false,
-              scheduled_at: new Date(itemData.scheduled_at),
-              executed_at: itemData.executed_at ? new Date(itemData.executed_at) : null,
-              created_at: new Date(itemData.created_at),
-              notes: itemData.notes || '',
-              mealLog: itemData.mealLog,
-              photos: itemData.photos,
-            })
+          if (data.settings.length || data.categories) {
+            await useSettingsStore().loadSettings()
+            await useLockStore().loadSettings()
+            await useTutorialStore().loadTutorialState()
           }
-
-          // 日課をインポート
-          if (data.routines) {
-            for (const routineData of data.routines) {
-              // バックアップに含まれるIDを保持して復元
-              await addRoutine({
-                id: routineData.id,
-                title: routineData.title,
-                yearMonth: routineData.yearMonth,
-                order: routineData.order,
-                created_at: new Date(routineData.created_at),
-              })
-            }
-          }
-
-          // 日課ログをインポート
-          if (data.routineLogs) {
-            for (const logData of data.routineLogs) {
-              await saveRoutineLog({
-                id: logData.id,
-                routineId: logData.routineId,
-                date: logData.date,
-                status: logData.status || 'unconfirmed',
-                completed_at: logData.completed_at ? new Date(logData.completed_at) : null,
-              })
-            }
-          }
-
-          // 日タイトルをインポート
-          if (data.dayTitles) {
-            for (const dayTitleData of data.dayTitles) {
-              await dayTitlesStore.saveDayTitle(dayTitleData.date, dayTitleData.title)
-            }
-          }
-
-          // アプリ設定をインポート
-          if (data.appSettings && data.appSettings.length > 0) {
-            for (const settingsData of data.appSettings) {
-              await saveAppSettings({
-                ...settingsData,
-                updated_at: new Date(settingsData.updated_at),
-              })
-            }
-            await settingsStore.loadSettings()
-            await lockStore.loadSettings()
-            await tutorialStore.loadTutorialState()
-          }
-
-          // 健康データをインポート
-          if (data.healthData) {
-            const { calculateTotalSleepHours, normalizeSleepSessionsForDate } = await import('~/utils/sleepSessions')
-            for (const healthDataItem of data.healthData) {
-              const normalizedSessions = healthDataItem.sleepSessions !== undefined
-                ? normalizeSleepSessionsForDate(healthDataItem.date, healthDataItem.sleepSessions)
-                : undefined
-              const sleepHours = normalizedSessions && normalizedSessions.length > 0
-                ? calculateTotalSleepHours(normalizedSessions, healthDataItem.date)
-                : healthDataItem.sleepHours
-              await saveHealthData({
-                ...healthDataItem,
-                ...(normalizedSessions !== undefined ? { sleepSessions: normalizedSessions } : {}),
-                ...(sleepHours !== undefined ? { sleepHours } : {}),
-                created_at: new Date(healthDataItem.created_at),
-                updated_at: new Date(healthDataItem.updated_at),
-              })
-            }
-          }
-
-          // 各ストアを再読み込みしてUIに反映（復元前のin-flight取得結果による上書きを防ぐためforce指定）
-          await useHealthDataStore().fetchHealthData({ force: true })
-          await itemsStore.fetchItems({ force: true })
-          await routinesStore.fetchAllRoutines()
-          await routinesStore.fetchAllRoutineLogs()
+          useDayTitlesStore().$reset()
+          await Promise.all([
+            useExpenseCategoriesStore().fetchCategories(),
+            usePresetsStore().fetchPresets(),
+            useHealthDataStore().fetchHealthData({ force: true }),
+            useItemsStore().fetchItems({ force: true }),
+            useRoutinesStore().fetchAllRoutines(),
+            useRoutinesStore().fetchAllRoutineLogs(),
+          ])
         })
       }
       catch (e) {

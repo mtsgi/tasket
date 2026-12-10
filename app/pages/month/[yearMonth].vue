@@ -10,6 +10,7 @@ import ExpenseChart from '~/components/MonthlyView/ExpenseChart.vue'
 import HealthChart from '~/components/MonthlyView/HealthChart.vue'
 import MonthlyHealthSummary from '~/components/MonthlyView/MonthlyHealthSummary.vue'
 import MonthlySummaryComponent from '~/components/MonthlyView/MonthlySummary.vue'
+import ExpenseCategoryChart from '~/components/shared/ExpenseCategoryChart.vue'
 import ExpenseRanking from '~/components/MonthlyView/ExpenseRanking.vue'
 import RoutineAchievementGrid from '~/components/MonthlyView/RoutineAchievementGrid.vue'
 import MonthlyPhotoAlbum from '~/components/MonthlyView/MonthlyPhotoAlbum.vue'
@@ -207,6 +208,10 @@ watch(yearMonthParam, async () => {
 
     <ExpenseChart :daily-totals="dailyTotals" />
 
+    <ExpenseCategoryChart
+      :items="items"
+      :period="yearMonthParam"
+    />
     <ExpenseRanking :ranking="expenseRanking" />
 
     <MonthlySummaryComponent :summary="summary" />

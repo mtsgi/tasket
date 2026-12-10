@@ -1,10 +1,13 @@
 <script setup lang="ts">
 /**
  * 年間支出ランキングコンポーネント
- * 年間の支出をカテゴリ別にランキング表示
+ * 年間の支出をタイトル別にランキング表示
  */
 import type { ExpenseRankingItem } from '~/types/item'
 import { formatCurrency } from '~/utils/formatters'
+import ExpenseBulkCategoryModal from '~/components/settings/ExpenseBulkCategoryModal.vue'
+
+const selectedTitle = ref<string>()
 
 const props = defineProps<{
   ranking: ExpenseRankingItem[]
@@ -66,6 +69,13 @@ const toggleExpanded = () => {
             <span class="count">{{ item.count }}{{ $t('回') }}</span>
           </div>
           <span class="amount amount-expense">{{ formatCurrency(item.totalAmount) }}</span>
+          <UiButton
+            icon
+            :aria-label="$t('「{title}」を一括分類', { title: item.title })"
+            @click="selectedTitle = item.title"
+          >
+            <Icon name="mdi:tag-outline" />
+          </UiButton>
         </li>
       </ol>
       <button
@@ -79,6 +89,11 @@ const toggleExpanded = () => {
         {{ isExpanded ? $t('折りたたむ') : $t('さらに表示') }}
       </button>
     </div>
+    <ExpenseBulkCategoryModal
+      v-if="selectedTitle !== undefined"
+      :initial-title="selectedTitle"
+      @close="selectedTitle = undefined"
+    />
   </section>
 </template>
 

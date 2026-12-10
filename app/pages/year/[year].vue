@@ -6,6 +6,7 @@
 import { formatYear, formatDisplayYear, addYears, formatYearMonth } from '~/utils/dateHelpers'
 import YearlySummary from '~/components/YearlyView/YearlySummary.vue'
 import YearlyExpenseChart from '~/components/YearlyView/YearlyExpenseChart.vue'
+import ExpenseCategoryChart from '~/components/shared/ExpenseCategoryChart.vue'
 import YearlyExpenseRanking from '~/components/YearlyView/YearlyExpenseRanking.vue'
 import MonthGrid from '~/components/YearlyView/MonthGrid.vue'
 import type { MonthlySummary } from '~/types/item'
@@ -145,6 +146,10 @@ onMounted(() => {
 
     <YearlyExpenseChart :monthly-summaries="monthlySummaries" />
 
+    <ExpenseCategoryChart
+      :items="items"
+      :period="yearParam"
+    />
     <YearlyExpenseRanking :ranking="expenseRanking" />
 
     <MonthGrid
