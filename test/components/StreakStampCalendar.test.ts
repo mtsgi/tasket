@@ -112,6 +112,7 @@ describe('StreakStampCalendar', () => {
     await nextTick()
     expect(wrapper.find('[data-testid="stamp-month-title"]').text()).toContain('2026年10月')
     expect(wrapper.find('[data-testid="stamp-month-summary"]').text()).toContain('1 / 31日')
+    expect(wrapper.emitted('update:yearMonth')).toEqual([['2026-09'], ['2026-08'], ['2026-10']])
 
     wrapper.unmount()
   })

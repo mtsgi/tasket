@@ -161,6 +161,7 @@ describe('DailyStreakModal', () => {
     await flushPromises()
 
     expect(streakStore.pendingOpenCalendarSeq).toBe(1)
+    expect(streakStore.pendingOpenCalendarYearMonth).toBe('2026-10')
     expect(streakStore.showDailyModal).toBe(false)
 
     wrapper.unmount()

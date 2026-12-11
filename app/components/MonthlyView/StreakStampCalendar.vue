@@ -29,13 +29,14 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  'update:yearMonth': [yearMonth: string]
   'update:selectedCategory': [category: StreakCategoryId]
   'selectDay': [date: string]
 }>()
 
 const { t, locale } = useI18n()
 
-// スタンプ帳内の表示月（親ページの年月変更時は同期しつつ、カード内で過去月参照が可能）
+// スタンプ帳内の表示月（親の連続記録カードと共有し、ページ遷移・カード内切替の双方で同期する）
 const displayYearMonth = ref(props.yearMonth)
 const selectedDate = ref<string | null>(null)
 
@@ -132,16 +133,20 @@ function selectCategory(categoryId: StreakCategoryId) {
   emit('update:selectedCategory', categoryId)
 }
 
+function setDisplayYearMonth(nextMonth: string) {
+  displayYearMonth.value = nextMonth
+  selectedDate.value = null
+  emit('update:yearMonth', nextMonth)
+}
+
 function shiftMonth(delta: number) {
   const base = dayjs(`${displayYearMonth.value}-01`)
   if (!base.isValid()) return
-  displayYearMonth.value = base.add(delta, 'month').format('YYYY-MM')
-  selectedDate.value = null
+  setDisplayYearMonth(base.add(delta, 'month').format('YYYY-MM'))
 }
 
 function goToCurrentMonth() {
-  displayYearMonth.value = currentMonth.value
-  selectedDate.value = null
+  setDisplayYearMonth(currentMonth.value)
 }
 
 function handleCellClick(cell: StampCalendarCell) {
@@ -155,10 +160,12 @@ function openSelectedDay() {
   }
 }
 
-// 親ページの月遷移に追従し、選択中日付をクリアして表示月との不整合を防ぐ
+// 親（StreakCard / ページ遷移）の表示月変更に追従し、選択中日付をクリアして不整合を防ぐ
 watch(() => props.yearMonth, (nextMonth) => {
-  displayYearMonth.value = nextMonth
-  selectedDate.value = null
+  if (displayYearMonth.value !== nextMonth) {
+    displayYearMonth.value = nextMonth
+    selectedDate.value = null
+  }
 })
 
 // 実効日付変更などで選択中日付が未来日・別月になった場合は選択を解除する

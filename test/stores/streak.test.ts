@@ -340,4 +340,24 @@ describe('useStreakStore', () => {
     expect(store.showDailyModal).toBe(false)
     expect(store.modalDate).toBeNull()
   })
+
+  it('スタンプ帳展開リクエストは対象年月が一致する場合のみ消費される', () => {
+    const store = useStreakStore()
+    store.now = new Date(2026, 11, 10, 9, 0)
+
+    store.requestOpenStampCalendar('2026-12')
+    expect(store.pendingOpenCalendarSeq).toBe(1)
+    expect(store.pendingOpenCalendarYearMonth).toBe('2026-12')
+
+    // 過去月（2026-11）のカードからは消費されない
+    expect(store.consumeOpenStampCalendarRequest('2026-11')).toBe(false)
+    expect(store.pendingOpenCalendarSeq).toBe(1)
+    expect(store.pendingOpenCalendarYearMonth).toBe('2026-12')
+
+    // 遷移先の当月（2026-12）のカードでのみ消費される
+    expect(store.consumeOpenStampCalendarRequest('2026-12')).toBe(true)
+    expect(store.pendingOpenCalendarSeq).toBe(0)
+    expect(store.pendingOpenCalendarYearMonth).toBeNull()
+    expect(store.consumeOpenStampCalendarRequest('2026-12')).toBe(false)
+  })
 })

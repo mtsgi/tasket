@@ -105,9 +105,14 @@ function close() {
 
 async function openStampCalendar() {
   const targetYearMonth = streakStore.today.slice(0, 7)
-  streakStore.requestOpenStampCalendar()
+  streakStore.requestOpenStampCalendar(targetYearMonth)
   close()
-  await router.push(`/month/${targetYearMonth}`)
+  try {
+    await router.push(`/month/${targetYearMonth}`)
+  }
+  catch {
+    streakStore.consumeOpenStampCalendarRequest(targetYearMonth)
+  }
 }
 
 /** 演出中であっても Escape キーで即座に閉じられるようにする */

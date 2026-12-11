@@ -25,9 +25,9 @@ const router = useRouter()
 const { t } = useI18n()
 
 const cardRef = ref<HTMLElement | null>(null)
-const stampCalendarRef = ref<InstanceType<typeof StreakStampCalendar> | null>(null)
 const isOpen = ref(false)
 const selectedCategory = ref<StreakCategoryId>('usage')
+const displayYearMonth = ref(props.yearMonth)
 const loadError = ref(false)
 
 const hasLoadError = computed(() => loadError.value || Boolean(healthDataStore.error || itemsStore.error || streakStore.error))
@@ -42,7 +42,7 @@ const datesByCategory = computed<Record<StreakCategoryId, string[]>>(() => ({
 const rows = computed(() => {
   return STREAK_CATEGORIES.map(category => ({
     ...category,
-    ...calculateStreak(datesByCategory.value[category.id] ?? [], streakStore.today, props.yearMonth),
+    ...calculateStreak(datesByCategory.value[category.id] ?? [], streakStore.today, displayYearMonth.value),
   }))
 })
 
@@ -84,13 +84,23 @@ function replayDailyModal() {
   streakStore.openDailyModal('replay')
 }
 
+// 月次ページ自体の対象年月が切り替わった場合は、スタンプ帳およびカテゴリ別テーブルの表示月も同期する
+watch(() => props.yearMonth, (nextYearMonth) => {
+  displayYearMonth.value = nextYearMonth
+})
+
 async function handlePendingCalendarOpen() {
-  if (streakStore.pendingOpenCalendarSeq <= 0) return
+  const targetYearMonth = streakStore.pendingOpenCalendarYearMonth
+  if (streakStore.pendingOpenCalendarSeq <= 0 || targetYearMonth !== props.yearMonth) {
+    return
+  }
+  if (!streakStore.consumeOpenStampCalendarRequest(props.yearMonth)) {
+    return
+  }
   isOpen.value = true
   selectedCategory.value = 'usage'
-  streakStore.consumeOpenStampCalendarRequest()
+  displayYearMonth.value = targetYearMonth
   await nextTick()
-  stampCalendarRef.value?.goToCurrentMonth()
   const prefersReducedMotion = typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -100,9 +110,12 @@ async function handlePendingCalendarOpen() {
   })
 }
 
-watch(() => streakStore.pendingOpenCalendarSeq, () => {
-  void handlePendingCalendarOpen()
-})
+watch(
+  () => [streakStore.pendingOpenCalendarSeq, streakStore.pendingOpenCalendarYearMonth, props.yearMonth] as const,
+  () => {
+    void handlePendingCalendarOpen()
+  },
+)
 
 async function loadRecords(force = false) {
   loadError.value = false
@@ -223,12 +236,12 @@ async function retryRecords() {
 
         <!-- 月間ログインカレンダー（スタンプ帳） -->
         <StreakStampCalendar
-          ref="stampCalendarRef"
-          :year-month="yearMonth"
+          :year-month="displayYearMonth"
           :selected-category="selectedCategory"
           :dates-by-category="datesByCategory"
           :activities-by-date="streakStore.usageActivitiesByDate"
           :today="streakStore.today"
+          @update:year-month="displayYearMonth = $event"
           @update:selected-category="selectedCategory = $event"
           @select-day="goToDay"
         />
@@ -245,7 +258,7 @@ async function retryRecords() {
               />
               {{ t('最長') }}
             </span>
-            <span>{{ t('この月') }}</span>
+            <span :title="displayYearMonth">{{ t('この月') }}</span>
           </div>
           <button
             v-for="row in primaryRows"
@@ -254,6 +267,7 @@ async function retryRecords() {
             class="streak-card__row streak-card__row--interactive"
             :class="{ 'is-selected': selectedCategory === row.id }"
             :aria-pressed="selectedCategory === row.id"
+            :data-row-category="row.id"
             @click="selectCategoryFromRow(row.id)"
           >
             <span class="streak-card__cat-name">
@@ -275,7 +289,7 @@ async function retryRecords() {
             </span>
             <strong>{{ t('{count}日', { count: row.current }) }}</strong>
             <span>{{ t('{count}日', { count: row.longest }) }}</span>
-            <span>{{ t('{count}日', { count: row.monthCount }) }}</span>
+            <span data-testid="row-month-count">{{ t('{count}日', { count: row.monthCount }) }}</span>
           </button>
         </div>
 
@@ -289,6 +303,7 @@ async function retryRecords() {
               class="streak-card__row streak-card__row--interactive"
               :class="{ 'is-selected': selectedCategory === row.id }"
               :aria-pressed="selectedCategory === row.id"
+              :data-row-category="row.id"
               @click="selectCategoryFromRow(row.id)"
             >
               <span class="streak-card__cat-name">
@@ -310,7 +325,7 @@ async function retryRecords() {
               </span>
               <strong>{{ t('{count}日', { count: row.current }) }}</strong>
               <span>{{ t('{count}日', { count: row.longest }) }}</span>
-              <span>{{ t('{count}日', { count: row.monthCount }) }}</span>
+              <span data-testid="row-month-count">{{ t('{count}日', { count: row.monthCount }) }}</span>
             </button>
           </div>
         </details>

@@ -71,6 +71,7 @@ export const useStreakStore = defineStore('streak', {
     modalDate: null as string | null,
     modalOpenSeq: 0,
     pendingOpenCalendarSeq: 0,
+    pendingOpenCalendarYearMonth: null as string | null,
     isCheckingIn: false,
     isAutoCheckInSuspended: false,
     error: null as string | null,
@@ -136,17 +137,24 @@ export const useStreakStore = defineStore('streak', {
     },
 
     /**
-     * 月次画面のスタンプ帳を展開・表示するリクエストを発行する
+     * 月次画面のスタンプ帳を展開・表示するリクエストを対象年月付きで発行する
      */
-    requestOpenStampCalendar() {
+    requestOpenStampCalendar(targetYearMonth?: string) {
+      this.pendingOpenCalendarYearMonth = targetYearMonth ?? this.today.slice(0, 7)
       this.pendingOpenCalendarSeq += 1
     },
 
     /**
-     * スタンプ帳の展開リクエストを消化済みにする
+     * 対象年月が一致するスタンプ帳の展開リクエストのみを消化済みにする
      */
-    consumeOpenStampCalendarRequest() {
+    consumeOpenStampCalendarRequest(yearMonth?: string): boolean {
+      if (this.pendingOpenCalendarSeq <= 0) return false
+      if (yearMonth !== undefined && this.pendingOpenCalendarYearMonth !== yearMonth) {
+        return false
+      }
       this.pendingOpenCalendarSeq = 0
+      this.pendingOpenCalendarYearMonth = null
+      return true
     },
 
     /**
