@@ -175,6 +175,10 @@ function handleOverlayClick(event: MouseEvent) {
       top: 0;
       background: #fff;
       z-index: 1;
+
+      .dark-mode & {
+        background-color: #2a2a2a;
+      }
     }
 
     &__body {
@@ -187,6 +191,10 @@ function handleOverlayClick(event: MouseEvent) {
       bottom: 0;
       background: #fff;
       flex-wrap: wrap;
+
+      .dark-mode & {
+        background-color: #2a2a2a;
+      }
     }
   }
 }

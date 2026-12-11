@@ -288,4 +288,76 @@ describe('useStreakStore', () => {
     expect(getAllDailyActivities).not.toHaveBeenCalled()
     expect(recordDailyActivity).not.toHaveBeenCalled()
   })
+
+  it('自動表示設定がOFFでも利用履歴は記録し、モーダルのみ抑止する（手動再表示は可能でDBへ書き込まない）', async () => {
+    const settings = useSettingsStore()
+    settings.dailyCheckInModalEnabled = false
+    vi.mocked(recordDailyActivity).mockResolvedValue(true)
+    vi.mocked(getAllDailyActivities).mockResolvedValue([
+      { date: '2026-10-07', firstOpenedAt: new Date(2026, 9, 7, 9, 0), dateChangeLine: 0 },
+    ])
+
+    const store = useStreakStore()
+    expect(await store.checkIn(new Date(2026, 9, 7, 9, 0))).toBe(true)
+    expect(recordDailyActivity).toHaveBeenCalledTimes(1)
+    expect(store.showDailyModal).toBe(false)
+
+    // 手動再表示は設定OFFでも開け、DBへ重複記録しない
+    store.openDailyModal('replay')
+    expect(store.showDailyModal).toBe(true)
+    expect(store.modalTrigger).toBe('replay')
+    expect(store.modalDate).toBe('2026-10-07')
+    expect(recordDailyActivity).toHaveBeenCalledTimes(1)
+
+    const seqAfterFirstReplay = store.modalOpenSeq
+    store.openDailyModal('replay')
+    expect(store.modalOpenSeq).toBe(seqAfterFirstReplay + 1)
+    expect(recordDailyActivity).toHaveBeenCalledTimes(1)
+  })
+
+  it('モーダル表示待機中に日付変更線をまたいだ場合、古い日付のモーダルを破棄して誤表示を防ぐ', async () => {
+    const settings = useSettingsStore()
+    settings.dateChangeLine = 4
+    const store = useStreakStore()
+
+    // 03:59（実効日付 2026-10-06）に初回チェックインしてモーダル待機状態にする
+    vi.mocked(recordDailyActivity).mockResolvedValueOnce(true)
+    expect(await store.checkIn(new Date(2026, 9, 7, 3, 59))).toBe(true)
+    expect(store.showDailyModal).toBe(true)
+    expect(store.modalDate).toBe('2026-10-06')
+
+    // 04:00（実効日付 2026-10-07）に到達し、当日分が別タブ等で既に記録済み(false)だった場合、古いモーダルは破棄される
+    vi.mocked(recordDailyActivity).mockResolvedValueOnce(false)
+    expect(await store.checkIn(new Date(2026, 9, 7, 4, 0))).toBe(false)
+    expect(store.showDailyModal).toBe(false)
+    expect(store.modalDate).toBeNull()
+
+    // 再度 2026-10-07 で待機させたあと、invalidateStaleModal で翌実効日付へ跨いだ判定を同期的に破棄できる
+    store.openDailyModal('auto', '2026-10-07')
+    expect(store.invalidateStaleModal(new Date(2026, 9, 8, 3, 59))).toBe(false)
+    expect(store.showDailyModal).toBe(true)
+    expect(store.invalidateStaleModal(new Date(2026, 9, 8, 4, 0))).toBe(true)
+    expect(store.showDailyModal).toBe(false)
+    expect(store.modalDate).toBeNull()
+  })
+
+  it('スタンプ帳展開リクエストは対象年月が一致する場合のみ消費される', () => {
+    const store = useStreakStore()
+    store.now = new Date(2026, 11, 10, 9, 0)
+
+    store.requestOpenStampCalendar('2026-12')
+    expect(store.pendingOpenCalendarSeq).toBe(1)
+    expect(store.pendingOpenCalendarYearMonth).toBe('2026-12')
+
+    // 過去月（2026-11）のカードからは消費されない
+    expect(store.consumeOpenStampCalendarRequest('2026-11')).toBe(false)
+    expect(store.pendingOpenCalendarSeq).toBe(1)
+    expect(store.pendingOpenCalendarYearMonth).toBe('2026-12')
+
+    // 遷移先の当月（2026-12）のカードでのみ消費される
+    expect(store.consumeOpenStampCalendarRequest('2026-12')).toBe(true)
+    expect(store.pendingOpenCalendarSeq).toBe(0)
+    expect(store.pendingOpenCalendarYearMonth).toBeNull()
+    expect(store.consumeOpenStampCalendarRequest('2026-12')).toBe(false)
+  })
 })

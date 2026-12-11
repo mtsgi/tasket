@@ -52,6 +52,7 @@ async function checkDailyActivity() {
 function handleVisibilityChange() {
   if (document.visibilityState !== 'hidden') {
     lockStore.checkTimeout()
+    streakStore.invalidateStaleModal()
     void checkDailyActivity()
   }
 }
@@ -134,6 +135,27 @@ const backgroundStyle = computed(() => {
 const showLockScreen = computed(() => {
   return lockStore.isLockConfigured && lockStore.isLocked
 })
+
+// 表示待機中（チュートリアル・ロック中など）に日付変更線をまたいだ場合、古い日付のモーダルを破棄して再判定する
+watch(
+  () => [initialized.value, showLockScreen.value, tutorialStore.hasSeenTutorial, tutorialStore.isActive, settingsStore.dateChangeLine],
+  () => {
+    if (!initialized.value) return
+    if (streakStore.invalidateStaleModal()) {
+      void checkDailyActivity()
+    }
+  },
+  { flush: 'sync' },
+)
+
+// デイリーチェックインモーダルを表示するかどうか（現在実効日付と一致する場合のみ表示）
+const showDailyStreakModal = computed(() => {
+  if (!initialized.value || showLockScreen.value || !tutorialStore.hasSeenTutorial || tutorialStore.isActive || !streakStore.showDailyModal) {
+    return false
+  }
+  const currentEffectiveDate = getEffectiveDateForTime(new Date(), settingsStore.dateChangeLine)
+  return streakStore.modalDate === currentEffectiveDate && streakStore.modalDate === streakStore.today
+})
 </script>
 
 <template>
@@ -157,7 +179,7 @@ const showLockScreen = computed(() => {
     <!-- チュートリアルモーダル -->
     <TutorialModal v-if="!showLockScreen" />
     <DailyStreakModal
-      :show="initialized && !showLockScreen && tutorialStore.hasSeenTutorial && !tutorialStore.isActive && streakStore.showDailyModal"
+      :show="showDailyStreakModal"
     />
   </div>
 </template>

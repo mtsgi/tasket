@@ -73,6 +73,12 @@ interface Item {
 - バックアップのv10形式はJSON・クラウドともに `expenseCategories` と `presets` を含みます。取り込みは `backupData.ts` の検証とトランザクションを共有します。グラフ形式は `appSettings.expenseCategoryChartType` に保存します。旧形式の支出は未分類で読み込みます。
 - 月次・年次のカテゴリ内訳は `items` ストアの日付変更線を反映した期間を使い、同じ期間の収支サマリー・タイトルランキング・収支グラフと計上範囲を揃えます。
 
+### デイリーチェックインと連続記録（スタンプ帳）
+
+- 既存の `dailyActivities` ストア（IndexedDB v9 で追加）と `appSettings.dailyCheckInModalEnabled`（デフォルト `true`）を利用し、不要な IndexedDB スキーマ変更を行いません。
+- `useStreakStore.checkIn()` による日次利用履歴の保存と、UI 演出（`openDailyModal` / `closeDailyModal` / `invalidateStaleModal`）は分離します。自動表示設定がオフでも利用履歴は記録され、再表示操作で履歴が重複することはありません。また、チュートリアルやロック画面での待機中に日付変更線をまたいだ場合、古い実効日付のモーダルは自動的に破棄します。
+- 累計利用日数・マイルストーン進捗（7 / 14 / 30 / 100 / 180 / 365日、以降は365日単位）・特別演出要否（マイルストーン到達日または過去の別連続記録突破日）・月間スタンプ帳データは `app/utils/streak.ts` の純粋関数で履歴から決定的に算出します。
+
 ### MealLog (食事ログ)
 
 TODOアイテムに紐づけて食事内容を記録します。

@@ -340,6 +340,14 @@ async function handleDateChangeLineChange() {
 }
 
 /**
+ * デイリーチェックインモーダル自動表示設定の変更ハンドラ
+ */
+async function handleDailyCheckInModalChange() {
+  await nextTick()
+  await settingsStore.saveSettings()
+}
+
+/**
  * 身長変更ハンドラ
  */
 async function handleHeightChange() {
@@ -671,6 +679,29 @@ function goBack() {
         <span>
           {{ $t('例: 4時に設定した場合、12月12日は当日4:00から翌日3:59までを指します') }}
         </span>
+      </div>
+    </section>
+
+    <!-- デイリーチェックイン設定 -->
+    <section class="settings-section card">
+      <h2>
+        <Icon name="mdi:fire" />
+        {{ $t('デイリーチェックイン') }}
+      </h2>
+      <div class="setting-item">
+        <div class="setting-info">
+          <h3>{{ $t('デイリーチェックインモーダルを自動表示') }}</h3>
+          <p>{{ $t('その日初めてTasketを開いたときにチェックイン演出を表示します。オフにしても利用履歴の自動記録は続けられます。') }}</p>
+        </div>
+        <label class="toggle-switch">
+          <input
+            v-model="settingsStore.dailyCheckInModalEnabled"
+            type="checkbox"
+            data-testid="daily-checkin-modal-toggle"
+            @change="handleDailyCheckInModalChange"
+          >
+          <span class="slider" />
+        </label>
       </div>
     </section>
 

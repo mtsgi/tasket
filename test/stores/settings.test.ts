@@ -20,6 +20,7 @@ describe('useSettingsStore', () => {
       expect(store.backgroundImage).toBe('none')
       expect(store.calendarDisplay.showExpense).toBe(true)
       expect(store.calendarDisplay.showIncome).toBe(true)
+      expect(store.dailyCheckInModalEnabled).toBe(true)
     })
   })
 
@@ -63,6 +64,7 @@ describe('useSettingsStore', () => {
             showMainTask: true,
             showTaskCount: false,
           },
+          dailyCheckInModalEnabled: false,
           updated_at: new Date(),
         })
 
@@ -74,6 +76,39 @@ describe('useSettingsStore', () => {
         expect(store.language).toBe('en')
         expect(store.backgroundImage).toBe('/test.jpg')
         expect(store.calendarDisplay.showExpense).toBe(false)
+        expect(store.dailyCheckInModalEnabled).toBe(false)
+      })
+
+      it('旧形式設定に dailyCheckInModalEnabled がない場合は true へフォールバックする', async () => {
+        const { getAppSettings } = await import('~/utils/db')
+        vi.mocked(getAppSettings).mockResolvedValue({
+          id: 'app-settings',
+          hasSeenTutorial: true,
+          lockEnabled: false,
+          pinHash: null,
+          biometricEnabled: false,
+          biometricCredentialId: null,
+          maxAttempts: 5,
+          lockTimeout: 0,
+          darkMode: false,
+          darkModeSync: false,
+          backgroundImage: 'none',
+          dateChangeLine: 0,
+          language: 'ja',
+          calendarDisplay: {
+            showExpense: true,
+            showIncome: true,
+            showMainTask: true,
+            showTaskCount: true,
+          },
+          updated_at: new Date(),
+        })
+
+        const store = useSettingsStore()
+        store.dailyCheckInModalEnabled = false
+        await store.loadSettings()
+
+        expect(store.dailyCheckInModalEnabled).toBe(true)
       })
 
       it('設定が存在しない場合はデフォルト値を維持する', async () => {
@@ -86,6 +121,7 @@ describe('useSettingsStore', () => {
         expect(store.darkMode).toBe(false)
         expect(store.dateChangeLine).toBe(0)
         expect(store.language).toBe('ja')
+        expect(store.dailyCheckInModalEnabled).toBe(true)
       })
     })
 
@@ -95,9 +131,12 @@ describe('useSettingsStore', () => {
         vi.mocked(getAppSettings).mockResolvedValue(undefined)
 
         const store = useSettingsStore()
-        await store.saveSettings()
+        await store.setDailyCheckInModalEnabled(false)
 
         expect(saveAppSettings).toHaveBeenCalledOnce()
+        expect(saveAppSettings).toHaveBeenCalledWith(expect.objectContaining({
+          dailyCheckInModalEnabled: false,
+        }))
       })
     })
 
