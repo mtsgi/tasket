@@ -11,9 +11,12 @@ import {
   CHUNK_TRANSFER_TIMEOUT_MS,
   computeUploadTimeoutMs,
   createTimedAbortSignal,
+  DEFAULT_BASE_DELAY_MS,
   DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchTextWithRetry,
   fetchWithRetry,
   METADATA_TIMEOUT_MS,
+  readResponseTextWithTimeout,
   responseToDownloadResult,
 } from './httpRetry'
 import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
@@ -36,6 +39,7 @@ export interface AzureBlobAdapterOptions {
   chunkTimeoutMs?: number
   downloadIdleTimeoutMs?: number
   metadataTimeoutMs?: number
+  baseDelayMs?: number
 }
 
 export class AzureBlobAdapter extends BaseCloudAdapter {
@@ -46,6 +50,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
   private readonly chunkTimeoutMs: number
   private readonly downloadIdleTimeoutMs: number
   private readonly metadataTimeoutMs: number
+  private readonly baseDelayMs: number
 
   constructor(
     config: CloudBackupConfig,
@@ -59,6 +64,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     this.chunkTimeoutMs = options.chunkTimeoutMs ?? CHUNK_TRANSFER_TIMEOUT_MS
     this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS
     this.metadataTimeoutMs = options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS
+    this.baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS
   }
 
   /**
@@ -96,7 +102,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
 
     if (payload.size <= this.singleUploadLimit) {
       const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
-      const response = await fetchWithRetry(
+      const response = await fetchTextWithRetry(
         timedSignal => fetch(baseUrl, {
           method: 'PUT',
           headers: {
@@ -107,12 +113,11 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
           body: payload.blob,
           signal: timedSignal,
         }),
-        { signal: options.signal, timeoutMs: uploadTimeoutMs },
+        { signal: options.signal, timeoutMs: uploadTimeoutMs, baseDelayMs: this.baseDelayMs },
       )
 
       if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
+        throw new Error(`アップロードに失敗しました: ${response.status} ${response.text}`)
       }
 
       return blobName
@@ -130,7 +135,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
       const blockId = formatBlockId(blockIndex)
       const blockUrl = `${baseUrl}&comp=block&blockid=${encodeURIComponent(blockId)}`
 
-      const blockResponse = await fetchWithRetry(
+      const blockResponse = await fetchTextWithRetry(
         timedSignal => fetch(blockUrl, {
           method: 'PUT',
           headers: {
@@ -140,12 +145,11 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
           body: chunk,
           signal: timedSignal,
         }),
-        { signal: options.signal, timeoutMs: this.chunkTimeoutMs },
+        { signal: options.signal, timeoutMs: this.chunkTimeoutMs, baseDelayMs: this.baseDelayMs },
       )
 
       if (!blockResponse.ok) {
-        const errorText = await blockResponse.text()
-        throw new Error(`ブロックのアップロードに失敗しました: ${blockResponse.status} ${errorText}`)
+        throw new Error(`ブロックのアップロードに失敗しました: ${blockResponse.status} ${blockResponse.text}`)
       }
 
       blockIds.push(blockId)
@@ -159,7 +163,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     const blockListXml = `<?xml version="1.0" encoding="utf-8"?><BlockList>${blockIds.map(id => `<Latest>${id}</Latest>`).join('')}</BlockList>`
     const commitUrl = `${baseUrl}&comp=blocklist`
 
-    const commitResponse = await fetchWithRetry(
+    const commitResponse = await fetchTextWithRetry(
       timedSignal => fetch(commitUrl, {
         method: 'PUT',
         headers: {
@@ -170,12 +174,11 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
         body: blockListXml,
         signal: timedSignal,
       }),
-      { signal: options.signal, timeoutMs: this.metadataTimeoutMs },
+      { signal: options.signal, timeoutMs: this.metadataTimeoutMs, baseDelayMs: this.baseDelayMs },
     )
 
     if (!commitResponse.ok) {
-      const errorText = await commitResponse.text()
-      throw new Error(`ブロックリストの確定に失敗しました: ${commitResponse.status} ${errorText}`)
+      throw new Error(`ブロックリストの確定に失敗しました: ${commitResponse.status} ${commitResponse.text}`)
     }
 
     return blobName
@@ -199,11 +202,11 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
         },
         signal: timedSignal,
       }),
-      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs },
+      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs, baseDelayMs: this.baseDelayMs },
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
+      const errorText = await readResponseTextWithTimeout(response, this.metadataTimeoutMs, options.signal)
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
@@ -223,7 +226,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
 
     const url = `https://${accountName}.blob.core.windows.net/${containerName}?${sasToken}&restype=container&comp=list&prefix=backups/`
 
-    const response = await fetchWithRetry(
+    const response = await fetchTextWithRetry(
       timedSignal => fetch(url, {
         method: 'GET',
         headers: {
@@ -231,15 +234,14 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
         },
         signal: timedSignal,
       }),
-      { timeoutMs: this.metadataTimeoutMs },
+      { timeoutMs: this.metadataTimeoutMs, baseDelayMs: this.baseDelayMs },
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`リスト取得に失敗しました: ${response.status} ${errorText}`)
+      throw new Error(`リスト取得に失敗しました: ${response.status} ${response.text}`)
     }
 
-    const xml = await response.text()
+    const xml = response.text
 
     // XMLをパース
     const parser = new DOMParser()
@@ -303,6 +305,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
         },
         signal: timed.signal,
       })
+      await response.body?.cancel().catch(() => {})
 
       return response.ok || response.status === 404 // コンテナが存在しなくても接続は成功
     }

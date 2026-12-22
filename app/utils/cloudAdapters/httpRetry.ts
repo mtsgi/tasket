@@ -255,18 +255,114 @@ export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> 
 }
 
 /**
- * 冪等な HTTP リクエストを安全なタイムアウトおよび指数バックオフ付きで実行する。
- * - タイムアウト時は CloudTimeoutError として扱い、ユーザーキャンセル（AbortError）とは区別してリトライ対象とする。
+ * TimedAbortHandle を有効にしたままレスポンス本文を文字列として読み取る。
+ * fetch に渡した AbortSignal が本文ストリームへ伝播しない環境やモック Response でも、
+ * タイムアウト／ユーザーキャンセル時に本文ストリームをキャンセルして確実に
+ * CloudTimeoutError または AbortError で中断する。
+ */
+export async function readResponseBodyText(
+  response: Response,
+  timed: TimedAbortHandle,
+  userSignal?: AbortSignal,
+  timeoutDetail?: string,
+): Promise<string> {
+  if (userSignal?.aborted) {
+    await response.body?.cancel().catch(() => {})
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  if (timed.didTimeout()) {
+    await response.body?.cancel().catch(() => {})
+    throw new CloudTimeoutError(timeoutDetail)
+  }
+
+  return await new Promise<string>((resolve, reject) => {
+    let settled = false
+
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      void response.body?.cancel().catch(() => {})
+      if (timed.didTimeout()) {
+        reject(new CloudTimeoutError(timeoutDetail))
+      }
+      else {
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+    }
+
+    if (timed.signal.aborted) {
+      onAbort()
+      return
+    }
+    timed.signal.addEventListener('abort', onAbort, { once: true })
+
+    response.text().then(
+      (text) => {
+        if (settled) return
+        settled = true
+        timed.signal.removeEventListener('abort', onAbort)
+        resolve(text)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        timed.signal.removeEventListener('abort', onAbort)
+        if (timed.didTimeout()) {
+          reject(new CloudTimeoutError(timeoutDetail))
+        }
+        else if (userSignal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'))
+        }
+        else {
+          reject(error)
+        }
+      },
+    )
+  })
+}
+
+/**
+ * 既存の Response（主にダウンロード時のエラー応答等）の本文を
+ * タイムアウト・ユーザーキャンセル制御付きで読み取る。
+ */
+export async function readResponseTextWithTimeout(
+  response: Response,
+  timeoutMs: number = METADATA_TIMEOUT_MS,
+  userSignal?: AbortSignal,
+): Promise<string> {
+  const timed = createTimedAbortSignal(timeoutMs, userSignal)
+  try {
+    return await readResponseBodyText(response, timed, userSignal, `${timeoutMs}ms`)
+  }
+  finally {
+    timed.cleanup()
+  }
+}
+
+export interface FetchRetryOptions {
+  maxRetries?: number
+  baseDelayMs?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+  shouldRetryResponse?: (response: Response) => boolean
+}
+
+export interface FetchTextResult {
+  status: number
+  ok: boolean
+  headers: Headers
+  text: string
+}
+
+/**
+ * 冪等な HTTP リクエストを安全なタイムアウトおよび指数バックオフ付きで実行する（ヘッダ受信まで）。
+ * - ストリームダウンロード用途向け。本文を受信する際は responseToDownloadResult()（アイドルタイムアウト）
+ *   または readResponseTextWithTimeout() を使用すること。
+ * - メタデータ・一覧・JSON 応答・エラー本文など全文を読み切る用途は fetchTextWithRetry() を使用する。
  */
 export async function fetchWithRetry(
   executor: (signal: AbortSignal, attempt: number) => Promise<Response>,
-  options: {
-    maxRetries?: number
-    baseDelayMs?: number
-    timeoutMs?: number
-    signal?: AbortSignal
-    shouldRetryResponse?: (response: Response) => boolean
-  } = {},
+  options: FetchRetryOptions = {},
 ): Promise<Response> {
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES
   const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS
@@ -304,6 +400,86 @@ export async function fetchWithRetry(
 
       if (wasTimeout) {
         const timeoutError = new CloudTimeoutError(`${timeoutMs}ms`)
+        lastError = timeoutError
+        if (attempt >= maxRetries) {
+          throw timeoutError
+        }
+        const jitter = Math.floor(Math.random() * 250)
+        const delayMs = baseDelayMs * (2 ** attempt) + jitter
+        await sleepWithAbort(delayMs, signal)
+        continue
+      }
+
+      if (isBackupAbortError(error) || signal?.aborted) {
+        throw error
+      }
+      lastError = error
+      if (attempt >= maxRetries) {
+        throw error
+      }
+      const jitter = Math.floor(Math.random() * 250)
+      const delayMs = baseDelayMs * (2 ** attempt) + jitter
+      await sleepWithAbort(delayMs, signal)
+    }
+  }
+
+  throw lastError ?? new Error('通信に失敗しました')
+}
+
+/**
+ * 冪等な HTTP リクエストを実行し、レスポンスヘッダだけでなく本文の読み取り完了まで
+ * 同一のタイムアウトおよびユーザー AbortSignal 制御を維持してテキスト本文を返す。
+ * - ヘッダ到着後に本文受信が停止した場合も CloudTimeoutError として確実に中断・リトライする。
+ */
+export async function fetchTextWithRetry(
+  executor: (signal: AbortSignal, attempt: number) => Promise<Response>,
+  options: FetchRetryOptions = {},
+): Promise<FetchTextResult> {
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES
+  const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS
+  const timeoutMs = options.timeoutMs ?? METADATA_TIMEOUT_MS
+  const { signal, shouldRetryResponse } = options
+
+  let lastError: unknown
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    throwIfAborted(signal)
+    const timed = createTimedAbortSignal(timeoutMs, signal)
+
+    try {
+      const response = await executor(timed.signal, attempt)
+
+      const retryable = shouldRetryResponse
+        ? shouldRetryResponse(response)
+        : isRetryableHttpStatus(response.status)
+
+      if (retryable && attempt < maxRetries) {
+        const retryAfter = parseRetryAfterMs(response.headers)
+        timed.cleanup()
+        // リトライ前に未読ボディを解放して接続リークを防ぐ
+        await response.body?.cancel().catch(() => {})
+
+        const jitter = Math.floor(Math.random() * 250)
+        const delayMs = retryAfter ?? (baseDelayMs * (2 ** attempt) + jitter)
+        await sleepWithAbort(delayMs, signal)
+        continue
+      }
+
+      // タイムアウトおよび AbortSignal を維持したまま本文の読み取り完了まで待機する
+      const text = await readResponseBodyText(response, timed, signal, `${timeoutMs}ms`)
+      timed.cleanup()
+      return {
+        status: response.status,
+        ok: response.ok,
+        headers: response.headers,
+        text,
+      }
+    }
+    catch (error) {
+      const wasTimeout = timed.didTimeout() || isCloudTimeoutError(error)
+      timed.cleanup()
+
+      if (wasTimeout && !signal?.aborted) {
+        const timeoutError = isCloudTimeoutError(error) ? error : new CloudTimeoutError(`${timeoutMs}ms`)
         lastError = timeoutError
         if (attempt >= maxRetries) {
           throw timeoutError

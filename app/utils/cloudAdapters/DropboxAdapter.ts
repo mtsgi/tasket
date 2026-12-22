@@ -17,9 +17,13 @@ import {
   DEFAULT_BASE_DELAY_MS,
   DEFAULT_MAX_RETRIES,
   DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchTextWithRetry,
   fetchWithRetry,
+  isCloudTimeoutError,
   isRetryableHttpStatus,
   METADATA_TIMEOUT_MS,
+  readResponseBodyText,
+  readResponseTextWithTimeout,
   responseToDownloadResult,
   sleepWithAbort,
 } from './httpRetry'
@@ -150,7 +154,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
     signal?: AbortSignal,
   ): Promise<DropboxMetadataResponse | null> {
     try {
-      const response = await fetchWithRetry(
+      const response = await fetchTextWithRetry(
         timedSignal => fetch('https://api.dropboxapi.com/2/files/get_metadata', {
           method: 'POST',
           headers: {
@@ -168,9 +172,12 @@ export class DropboxAdapter extends BaseCloudAdapter {
         },
       )
       if (!response.ok) return null
-      return await response.json() as DropboxMetadataResponse
+      return JSON.parse(response.text) as DropboxMetadataResponse
     }
-    catch {
+    catch (error) {
+      if ((isBackupAbortError(error) || signal?.aborted) && !isCloudTimeoutError(error)) {
+        throw error
+      }
       return null
     }
   }
@@ -185,7 +192,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
     options: CloudTransferOptions,
   ): Promise<string> {
     const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
-    const response = await fetchWithRetry(
+    const response = await fetchTextWithRetry(
       timedSignal => fetch('https://content.dropboxapi.com/2/files/upload', {
         method: 'POST',
         headers: {
@@ -209,11 +216,10 @@ export class DropboxAdapter extends BaseCloudAdapter {
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
+      throw new Error(`アップロードに失敗しました: ${response.status} ${response.text}`)
     }
 
-    const result = await response.json() as DropboxMetadataResponse
+    const result = JSON.parse(response.text) as DropboxMetadataResponse
     return result.path_display || path
   }
 
@@ -231,7 +237,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
     const firstChunk = payload.blob.slice(0, firstChunkEnd)
 
     // 1. セッション開始（初回チャンク同時送信）
-    const startResponse = await fetchWithRetry(
+    const startResponse = await fetchTextWithRetry(
       timedSignal => fetch('https://content.dropboxapi.com/2/files/upload_session/start', {
         method: 'POST',
         headers: {
@@ -250,11 +256,10 @@ export class DropboxAdapter extends BaseCloudAdapter {
     )
 
     if (!startResponse.ok) {
-      const errorText = await startResponse.text()
-      throw new Error(`アップロードセッション開始に失敗しました: ${startResponse.status} ${errorText}`)
+      throw new Error(`アップロードセッション開始に失敗しました: ${startResponse.status} ${startResponse.text}`)
     }
 
-    const startResult = await startResponse.json() as { session_id?: string }
+    const startResult = JSON.parse(startResponse.text) as { session_id?: string }
     const sessionId = startResult.session_id
     if (!sessionId) {
       throw new Error('Dropbox セッションIDを取得できませんでした')
@@ -290,6 +295,14 @@ export class DropboxAdapter extends BaseCloudAdapter {
             body: chunk,
             signal: timed.signal,
           })
+
+          // 本文の受信完了までタイムアウトおよび AbortSignal 制御を維持する
+          const responseText = await readResponseBodyText(
+            appendRes,
+            timed,
+            options.signal,
+            `${this.chunkTimeoutMs}ms`,
+          )
           timed.cleanup()
 
           if (appendRes.ok) {
@@ -297,11 +310,9 @@ export class DropboxAdapter extends BaseCloudAdapter {
             break
           }
 
-          const errorText = await appendRes.text()
-
           // 応答消失後の再送でサーバー側が既に直前チャンクを受理していた場合の復旧
           if (appendRes.status === 409) {
-            const correctOffset = extractIncorrectOffset(errorText)
+            const correctOffset = extractIncorrectOffset(responseText)
             if (correctOffset === expectedNextOffset) {
               chunkAccepted = true
               break
@@ -310,17 +321,17 @@ export class DropboxAdapter extends BaseCloudAdapter {
           }
 
           if (!isRetryableHttpStatus(appendRes.status) || attempt >= DEFAULT_MAX_RETRIES) {
-            throw new Error(`アップロードに失敗しました: ${appendRes.status} ${errorText}`)
+            throw new Error(`アップロードに失敗しました: ${appendRes.status} ${responseText}`)
           }
 
           await sleepWithAbort(this.baseDelayMs * (2 ** attempt), options.signal)
         }
         catch (error) {
-          const wasTimeout = timed.didTimeout()
+          const wasTimeout = (timed.didTimeout() || isCloudTimeoutError(error)) && !options.signal?.aborted
           timed.cleanup()
 
           if (wasTimeout) {
-            const timeoutError = new CloudTimeoutError(`${this.chunkTimeoutMs}ms`)
+            const timeoutError = isCloudTimeoutError(error) ? error : new CloudTimeoutError(`${this.chunkTimeoutMs}ms`)
             lastError = timeoutError
             if (attempt >= DEFAULT_MAX_RETRIES) {
               throw timeoutError
@@ -397,24 +408,30 @@ export class DropboxAdapter extends BaseCloudAdapter {
           body: finalChunk,
           signal: timed.signal,
         })
+
+        // 完了応答（JSON またはエラー本文）の読み取り完了までタイムアウト・キャンセルを維持する
+        const responseText = await readResponseBodyText(
+          finishRes,
+          timed,
+          options.signal,
+          `${this.chunkTimeoutMs}ms`,
+        )
         timed.cleanup()
 
         if (finishRes.ok) {
-          const result = await finishRes.json() as DropboxMetadataResponse
+          const result = JSON.parse(responseText) as DropboxMetadataResponse
           options.onProgress?.(totalSize, totalSize)
           return result.path_display || path
         }
 
-        const errorText = await finishRes.text()
-
         // 既に直前の finish がサーバー側で成功していた場合（409 closed / incorrect_offset）
-        if (finishRes.status === 409 && (isSessionClosedError(errorText) || extractIncorrectOffset(errorText) === totalSize)) {
+        if (finishRes.status === 409 && (isSessionClosedError(responseText) || extractIncorrectOffset(responseText) === totalSize)) {
           const confirmedPath = await verifyAlreadyCommitted()
           if (confirmedPath) {
             options.onProgress?.(totalSize, totalSize)
             return confirmedPath
           }
-          throw new Error(`アップロード完了処理に失敗しました: ${finishRes.status} ${errorText}`)
+          throw new Error(`アップロード完了処理に失敗しました: ${finishRes.status} ${responseText}`)
         }
 
         if (!isRetryableHttpStatus(finishRes.status) || attempt >= DEFAULT_MAX_RETRIES) {
@@ -426,7 +443,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
               return confirmedPath
             }
           }
-          throw new Error(`アップロード完了処理に失敗しました: ${finishRes.status} ${errorText}`)
+          throw new Error(`アップロード完了処理に失敗しました: ${finishRes.status} ${responseText}`)
         }
 
         // リトライ前に既に完了していないかメタデータを確認（重複・無駄な再送を防止）
@@ -439,7 +456,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
         await sleepWithAbort(this.baseDelayMs * (2 ** attempt), options.signal)
       }
       catch (error) {
-        const wasTimeout = timed.didTimeout()
+        const wasTimeout = (timed.didTimeout() || isCloudTimeoutError(error)) && !options.signal?.aborted
         timed.cleanup()
 
         if (!wasTimeout && (isBackupAbortError(error) || options.signal?.aborted)) {
@@ -449,7 +466,9 @@ export class DropboxAdapter extends BaseCloudAdapter {
           throw error
         }
 
-        const effectiveError = wasTimeout ? new CloudTimeoutError(`${this.chunkTimeoutMs}ms`) : error
+        const effectiveError = wasTimeout
+          ? (isCloudTimeoutError(error) ? error : new CloudTimeoutError(`${this.chunkTimeoutMs}ms`))
+          : error
         lastFinishError = effectiveError
 
         // ネットワーク切断・タイムアウトによる応答消失時は再送前にメタデータで完了照合する
@@ -505,7 +524,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
+      const errorText = await readResponseTextWithTimeout(response, this.metadataTimeoutMs, options.signal)
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
@@ -521,7 +540,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
   async list(): Promise<Array<{ path: string, size: number, lastModified: Date }>> {
     const accessToken = await this.getAccessToken()
 
-    const response = await fetchWithRetry(
+    const response = await fetchTextWithRetry(
       timedSignal => fetch('https://api.dropboxapi.com/2/files/list_folder', {
         method: 'POST',
         headers: {
@@ -546,11 +565,10 @@ export class DropboxAdapter extends BaseCloudAdapter {
       if (response.status === 409) {
         return []
       }
-      const errorText = await response.text()
-      throw new Error(`リスト取得に失敗しました: ${response.status} ${errorText}`)
+      throw new Error(`リスト取得に失敗しました: ${response.status} ${response.text}`)
     }
 
-    const data = await response.json() as {
+    const data = JSON.parse(response.text) as {
       entries?: Array<{
         '.tag': string
         'path_display': string
@@ -591,6 +609,7 @@ export class DropboxAdapter extends BaseCloudAdapter {
         },
         signal: timed.signal,
       })
+      await response.body?.cancel().catch(() => {})
 
       return response.ok
     }

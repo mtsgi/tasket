@@ -10,10 +10,14 @@
 import { BaseCloudAdapter } from './BaseCloudAdapter'
 import {
   computeUploadTimeoutMs,
+  DEFAULT_BASE_DELAY_MS,
   DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchTextWithRetry,
   fetchWithRetry,
   METADATA_TIMEOUT_MS,
+  readResponseTextWithTimeout,
   responseToDownloadResult,
+  type FetchTextResult,
 } from './httpRetry'
 import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
 import { decrypt } from '~/utils/encryption'
@@ -21,21 +25,30 @@ import { decrypt } from '~/utils/encryption'
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD'
 
+export interface S3CompatibleAdapterOptions {
+  uploadTimeoutMs?: number
+  downloadIdleTimeoutMs?: number
+  metadataTimeoutMs?: number
+  baseDelayMs?: number
+}
+
 export class S3CompatibleAdapter extends BaseCloudAdapter {
   private config: CloudBackupConfig
   private readonly uploadTimeoutMs?: number
   private readonly downloadIdleTimeoutMs: number
   private readonly metadataTimeoutMs: number
+  private readonly baseDelayMs: number
 
   constructor(
     config: CloudBackupConfig,
-    options: { uploadTimeoutMs?: number, downloadIdleTimeoutMs?: number, metadataTimeoutMs?: number } = {},
+    options: S3CompatibleAdapterOptions = {},
   ) {
     super()
     this.config = config
     this.uploadTimeoutMs = options.uploadTimeoutMs
     this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS
     this.metadataTimeoutMs = options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS
+    this.baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS
   }
 
   /**
@@ -258,8 +271,8 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     const isHttps = new URL(url).protocol === 'https:'
     const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
 
-    const sendSignedPut = async (payloadHash: string, body: Blob | ArrayBuffer): Promise<Response> => {
-      return await fetchWithRetry(
+    const sendSignedPut = async (payloadHash: string, body: Blob | ArrayBuffer): Promise<FetchTextResult> => {
+      return await fetchTextWithRetry(
         async (timedSignal) => {
           const { url: signedUrl, headers } = await this.signRequest('PUT', url, {
             payloadHash,
@@ -274,17 +287,17 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
             signal: timedSignal,
           })
         },
-        { signal: options.signal, timeoutMs: uploadTimeoutMs },
+        { signal: options.signal, timeoutMs: uploadTimeoutMs, baseDelayMs: this.baseDelayMs },
       )
     }
 
-    let response: Response
+    let response: FetchTextResult
     if (isHttps) {
       response = await sendSignedPut(UNSIGNED_PAYLOAD, payload.blob)
 
       // 一部の厳格なS3互換ゲートウェイが UNSIGNED-PAYLOAD を 400/501 で拒否した場合のみ SHA-256 署名へフォールバック
       if (response.status === 400 || response.status === 501) {
-        const errorBody = await response.text().catch(() => '')
+        const errorBody = response.text
         const shouldFallback = response.status === 501
           || /UNSIGNED-PAYLOAD|XAmzContentSHA256|InvalidArgument|InvalidRequest|NotImplemented/i.test(errorBody)
 
@@ -315,8 +328,7 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     }
 
     if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
+      throw new Error(`アップロードに失敗しました: ${response.status} ${response.text}`)
     }
 
     return path
@@ -346,11 +358,11 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
           signal: timedSignal,
         })
       },
-      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs },
+      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs, baseDelayMs: this.baseDelayMs },
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
+      const errorText = await readResponseTextWithTimeout(response, this.metadataTimeoutMs, options.signal)
       console.error('Download request failed:', {
         status: response.status,
         url,
@@ -381,7 +393,7 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     const prefix = encodeURIComponent('tasket-backups/')
     const url = `${endpoint}/${bucket}?list-type=2&prefix=${prefix}`
 
-    const response = await fetchWithRetry(
+    const response = await fetchTextWithRetry(
       async (timedSignal) => {
         const { url: signedUrl, headers } = await this.signRequest('GET', url)
         return await fetch(signedUrl, {
@@ -392,20 +404,19 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
           signal: timedSignal,
         })
       },
-      { timeoutMs: this.metadataTimeoutMs },
+      { timeoutMs: this.metadataTimeoutMs, baseDelayMs: this.baseDelayMs },
     )
 
     if (!response.ok) {
-      const errorText = await response.text()
       console.error('List request failed:', {
         status: response.status,
         url,
-        error: errorText,
+        error: response.text,
       })
-      throw new Error(`リスト取得に失敗しました: ${response.status} ${errorText}`)
+      throw new Error(`リスト取得に失敗しました: ${response.status} ${response.text}`)
     }
 
-    const xml = await response.text()
+    const xml = response.text
 
     // XMLをパース
     const parser = new DOMParser()
