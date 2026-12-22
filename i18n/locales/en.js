@@ -877,4 +877,40 @@ export default {
   'モデル状態を再確認': 'Recheck Model Status',
   'オンデバイスAIモデルの準備が完了しました（オフラインでも利用可能です）':
     'On-device AI model is ready (also available offline)',
+
+  // Large backup & gzip compression support
+  'アプリのデータを圧縮JSON（.json.gz）またはJSON（.json）ファイルとしてバックアップ・復元できます。':
+    'Back up and restore app data as compressed JSON (.json.gz) or plain JSON (.json) files.',
+  'エクスポート形式': 'Export Format',
+  '圧縮JSON (.json.gz) - 推奨': 'Compressed JSON (.json.gz) - Recommended',
+  '非圧縮JSON (.json)': 'Uncompressed JSON (.json)',
+  'このブラウザは圧縮形式に非対応のため非圧縮JSONのみ選択できます':
+    'This browser does not support gzip compression, so only uncompressed JSON is available.',
+  'このブラウザは圧縮に非対応のため非圧縮JSONでエクスポートしました':
+    'This browser does not support gzip compression; exported as uncompressed JSON instead.',
+  'このブラウザは圧縮形式のバックアップの解凍に対応していません':
+    'This browser does not support decompressing gzip backup files.',
+  '圧縮 (.json.gz)': 'Compressed (.json.gz)',
+  '非圧縮 (.json)': 'Uncompressed (.json)',
+  '圧縮前': 'Uncompressed',
+  'バックアップ形式': 'Backup Format',
+  '圧縮形式を使うと保存容量と通信量を削減できます（旧JSONファイルも復元可能です）':
+    'Using compressed format reduces storage and network usage (legacy JSON backups can still be restored).',
+  'データを読み取り中': 'Reading data',
+  'データを圧縮中': 'Compressing data',
+  'クラウドへアップロード中': 'Uploading to cloud',
+  'ファイルを保存中': 'Saving file',
+  'クラウドからダウンロード中': 'Downloading from cloud',
+  '圧縮データを解凍中': 'Decompressing backup',
+  'データを解析中': 'Parsing data',
+  'バックアップを検証中': 'Validating backup',
+  'データを反映中です（中断できません）': 'Applying data (cannot be canceled)',
+  '処理がキャンセルされました': 'Operation was canceled',
+  '圧縮ファイルが破損しています': 'The compressed backup file is corrupted',
+  'バックアップファイルの文字コードが不正です': 'The backup file contains invalid UTF-8 encoding',
+  'バックアップファイルのサイズが上限を超えています': 'The backup file exceeds the maximum allowed size',
+  'バックアップデータのサイズが上限を超えています': 'Backup data exceeds the maximum allowed size',
+  '他のバックアップまたは復元処理が実行中です': 'Another backup or restore operation is already in progress',
+  '別タブでバックアップまたは復元処理が実行中です': 'A backup or restore operation is already running in another tab',
+  '端末の保存容量が不足しています': 'Insufficient storage space on this device',
 }

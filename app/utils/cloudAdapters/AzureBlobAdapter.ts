@@ -1,25 +1,47 @@
 /**
  * Azure Blob Storageアダプター
  * Azure Blob Storage APIを使用したバックアップ・復元機能
+ *
+ * - 全リクエストに x-ms-version: 2023-11-03 を明示し、旧既定 API の 64 MiB 上限を回避
+ * - 100 MiB 以下: 単一 Put Blob
+ * - 100 MiB 超: 決定論的固定長 blockId による冪等 Put Block（16 MiB 単位）+ Put Block List コミット
  */
-
 import { BaseCloudAdapter } from './BaseCloudAdapter'
-import type { BackupData, CloudBackupConfig } from '~/types/cloudBackup'
+import { fetchWithRetry, responseToDownloadResult } from './httpRetry'
+import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
+import { throwIfAborted } from '~/utils/backupCodec'
 import { decrypt } from '~/utils/encryption'
+
+export const AZURE_API_VERSION = '2023-11-03'
+export const AZURE_SINGLE_UPLOAD_LIMIT = 100 * 1024 * 1024
+export const AZURE_BLOCK_SIZE = 16 * 1024 * 1024
+
+function formatBlockId(index: number): string {
+  // Azure Blob の制約: 同一 Blob 内の全 blockId は Base64 前の長さを完全に揃える必要がある
+  return btoa(`blk-${String(index).padStart(6, '0')}`)
+}
 
 export class AzureBlobAdapter extends BaseCloudAdapter {
   private config: CloudBackupConfig
+  private readonly singleUploadLimit: number
+  private readonly blockSize: number
 
-  constructor(config: CloudBackupConfig) {
+  constructor(
+    config: CloudBackupConfig,
+    options: { singleUploadLimit?: number, blockSize?: number } = {},
+  ) {
     super()
     this.config = config
+    this.singleUploadLimit = options.singleUploadLimit ?? AZURE_SINGLE_UPLOAD_LIMIT
+    this.blockSize = options.blockSize ?? AZURE_BLOCK_SIZE
   }
 
   /**
-   * SAS署名を生成（簡略版 - 実際にはサーバー側で生成すべき）
+   * SASトークンを取得
    */
   private async getSASToken(): Promise<string> {
-    const token = this.config.secretAccessKey ? await decrypt(this.config.secretAccessKey) : ''
+    const raw = this.config.secretAccessKey ? await decrypt(this.config.secretAccessKey) : ''
+    const token = raw.replace(/^\?/, '')
     if (!token) {
       throw new Error('SASトークンが設定されていません')
     }
@@ -38,59 +60,132 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
   }
 
   /**
-   * データをアップロード
+   * バイナリバックアップをアップロード
    */
-  async upload(data: BackupData, filename: string): Promise<string> {
+  async upload(payload: CloudUploadPayload, options: CloudTransferOptions = {}): Promise<string> {
     const accountName = await this.getAccountName()
     const sasToken = await this.getSASToken()
     const containerName = this.config.bucket || 'tasket-backups'
-    const blobName = `backups/${filename}`
+    const blobName = `backups/${payload.filename}`
+    const baseUrl = `https://${accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`
 
-    const url = `https://${accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`
-    const body = JSON.stringify(data, null, 2)
+    if (payload.size <= this.singleUploadLimit) {
+      const response = await fetchWithRetry(
+        () => fetch(baseUrl, {
+          method: 'PUT',
+          headers: {
+            'x-ms-version': AZURE_API_VERSION,
+            'x-ms-blob-type': 'BlockBlob',
+            'Content-Type': payload.contentType,
+          },
+          body: payload.blob,
+          signal: options.signal,
+        }),
+        { signal: options.signal },
+      )
 
-    const response = await fetch(url, {
-      method: 'PUT',
-      headers: {
-        'x-ms-blob-type': 'BlockBlob',
-        'Content-Type': 'application/json',
-      },
-      body,
-    })
+      if (!response.ok) {
+        const errorText = await response.text()
+        throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
+      }
 
-    if (!response.ok) {
-      const errorText = await response.text()
-      throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
+      return blobName
+    }
+
+    // 100 MiB 超: 決定論的 blockId による冪等 Put Block + Put Block List
+    const blockIds: string[] = []
+    let offset = 0
+    let blockIndex = 0
+
+    while (offset < payload.size) {
+      throwIfAborted(options.signal)
+      const end = Math.min(offset + this.blockSize, payload.size)
+      const chunk = payload.blob.slice(offset, end)
+      const blockId = formatBlockId(blockIndex)
+      const blockUrl = `${baseUrl}&comp=block&blockid=${encodeURIComponent(blockId)}`
+
+      const blockResponse = await fetchWithRetry(
+        () => fetch(blockUrl, {
+          method: 'PUT',
+          headers: {
+            'x-ms-version': AZURE_API_VERSION,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: chunk,
+          signal: options.signal,
+        }),
+        { signal: options.signal },
+      )
+
+      if (!blockResponse.ok) {
+        const errorText = await blockResponse.text()
+        throw new Error(`ブロックのアップロードに失敗しました: ${blockResponse.status} ${errorText}`)
+      }
+
+      blockIds.push(blockId)
+      offset = end
+      blockIndex += 1
+      options.onProgress?.(offset, payload.size)
+    }
+
+    // Put Block List で原子的コミット（同一 blockId 配列での再送は冪等）
+    throwIfAborted(options.signal)
+    const blockListXml = `<?xml version="1.0" encoding="utf-8"?><BlockList>${blockIds.map(id => `<Latest>${id}</Latest>`).join('')}</BlockList>`
+    const commitUrl = `${baseUrl}&comp=blocklist`
+
+    const commitResponse = await fetchWithRetry(
+      () => fetch(commitUrl, {
+        method: 'PUT',
+        headers: {
+          'x-ms-version': AZURE_API_VERSION,
+          'Content-Type': 'application/xml; charset=utf-8',
+          'x-ms-blob-content-type': payload.contentType,
+        },
+        body: blockListXml,
+        signal: options.signal,
+      }),
+      { signal: options.signal },
+    )
+
+    if (!commitResponse.ok) {
+      const errorText = await commitResponse.text()
+      throw new Error(`ブロックリストの確定に失敗しました: ${commitResponse.status} ${errorText}`)
     }
 
     return blobName
   }
 
   /**
-   * データをダウンロード
+   * データをストリームとしてダウンロード
    */
-  async download(blobName: string): Promise<BackupData> {
+  async download(blobName: string, options: CloudTransferOptions = {}): Promise<CloudDownloadResult> {
     const accountName = await this.getAccountName()
     const sasToken = await this.getSASToken()
     const containerName = this.config.bucket || 'tasket-backups'
 
     const url = `https://${accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`
 
-    const response = await fetch(url, {
-      method: 'GET',
-    })
+    const response = await fetchWithRetry(
+      () => fetch(url, {
+        method: 'GET',
+        headers: {
+          'x-ms-version': AZURE_API_VERSION,
+        },
+        signal: options.signal,
+      }),
+      { signal: options.signal },
+    )
 
     if (!response.ok) {
       const errorText = await response.text()
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    const data = await response.json()
-    return data as BackupData
+    return await responseToDownloadResult(response)
   }
 
   /**
-   * バックアップファイルのリストを取得
+   * バックアップファイルのリストを取得（.json および .json.gz 双方に対応）
    */
   async list(): Promise<Array<{ path: string, size: number, lastModified: Date }>> {
     const accountName = await this.getAccountName()
@@ -99,9 +194,12 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
 
     const url = `https://${accountName}.blob.core.windows.net/${containerName}?${sasToken}&restype=container&comp=list&prefix=backups/`
 
-    const response = await fetch(url, {
+    const response = await fetchWithRetry(() => fetch(url, {
       method: 'GET',
-    })
+      headers: {
+        'x-ms-version': AZURE_API_VERSION,
+      },
+    }))
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -166,6 +264,9 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
 
       const response = await fetch(url, {
         method: 'GET',
+        headers: {
+          'x-ms-version': AZURE_API_VERSION,
+        },
       })
 
       return response.ok || response.status === 404 // コンテナが存在しなくても接続は成功

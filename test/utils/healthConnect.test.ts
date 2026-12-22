@@ -1,11 +1,13 @@
 /**
  * healthConnect ユーティリティのユニットテスト
  */
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   applyWrittenFieldsToSyncMetadata,
   buildHealthConnectWritePayload,
+  exportStreamOnAndroid,
   mergeHealthConnectDailyData,
+  uint8ArrayToBase64,
 } from '~/utils/healthConnect'
 import { createHealthData } from '../helpers/factories'
 import { createSleepSessionDrafts, normalizeSleepSessionsForDate } from '~/utils/sleepSessions'
@@ -507,6 +509,68 @@ describe('healthConnect utilities', () => {
       expect(syncMeta.steps).toBeUndefined()
       expect(syncMeta.clientRecordVersions?.weight).toBe(1700000000100)
       expect(syncMeta.syncedAt).toBeDefined()
+    })
+  })
+
+  describe('exportStreamOnAndroid', () => {
+    it('バイナリストリームを指定チャンク単位で Base64 転送し完全なバイト列を再構成できる', async () => {
+      const source = new Uint8Array(100)
+      for (let i = 0; i < source.length; i++) source[i] = i & 0xFF
+
+      const receivedChunks: Uint8Array[] = []
+      let writtenTotal = 0
+      const plugin = {
+        beginFileExport: vi.fn().mockResolvedValue({ sessionId: 'sess-android-1' }),
+        writeFileExportChunk: vi.fn().mockImplementation(async ({ chunkBase64 }: { chunkBase64: string }) => {
+          const binary = atob(chunkBase64)
+          const bytes = Uint8Array.from(binary, c => c.charCodeAt(0))
+          receivedChunks.push(bytes)
+          writtenTotal += bytes.byteLength
+          return { bytesWritten: writtenTotal }
+        }),
+        finishFileExport: vi.fn().mockImplementation(async () => ({
+          saved: true,
+          uri: 'content://downloads/1',
+          bytesWritten: writtenTotal,
+        })),
+        abortFileExport: vi.fn().mockResolvedValue({ aborted: true }),
+      }
+
+      const stream = new Blob([source]).stream()
+      const result = await exportStreamOnAndroid('backup.json.gz', 'application/gzip', stream, {
+        chunkBytes: 32,
+        totalBytes: source.byteLength,
+        plugin,
+      })
+
+      expect(result).toEqual({ saved: true, uri: 'content://downloads/1', bytesWritten: 100 })
+      expect(plugin.writeFileExportChunk).toHaveBeenCalledTimes(4)
+      expect(plugin.abortFileExport).not.toHaveBeenCalled()
+
+      const merged = new Uint8Array(100)
+      let offset = 0
+      for (const chunk of receivedChunks) {
+        merged.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      expect(Array.from(merged)).toEqual(Array.from(source))
+      expect(uint8ArrayToBase64(new Uint8Array([]))).toBe('')
+    })
+
+    it('書き込み途中エラー時に必ず abortFileExport を呼んで一時ファイルをクリーンアップする', async () => {
+      const plugin = {
+        beginFileExport: vi.fn().mockResolvedValue({ sessionId: 'sess-android-err' }),
+        writeFileExportChunk: vi.fn().mockRejectedValue(new Error('Disk full')),
+        finishFileExport: vi.fn(),
+        abortFileExport: vi.fn().mockResolvedValue({ aborted: true }),
+      }
+
+      const stream = new Blob([new Uint8Array(64)]).stream()
+      await expect(
+        exportStreamOnAndroid('backup.json.gz', 'application/gzip', stream, { chunkBytes: 32, plugin }),
+      ).rejects.toThrow('Disk full')
+      expect(plugin.abortFileExport).toHaveBeenCalledWith({ sessionId: 'sess-android-err' })
+      expect(plugin.finishFileExport).not.toHaveBeenCalled()
     })
   })
 })

@@ -1,10 +1,16 @@
 /**
  * WebDAVストレージアダプター
  * WebDAV対応のクラウドストレージ（Nextcloud、ownCloud、Box、など）に対応
+ *
+ * - Content-Encoding は付与せずバイナリをそのまま PUT する
+ * - 応答消失（ネットワーク断・タイムアウト等）時はサーバー側で保存が完了している可能性があるため
+ *   誤削除を防ぐ目的で DELETE は送信しない。ユーザーが明示的にキャンセル（AbortError）した場合のみ
+ *   ベストエフォートで DELETE クリーンアップを試みる。
  */
-
 import { BaseCloudAdapter } from './BaseCloudAdapter'
-import type { BackupData, CloudBackupConfig } from '~/types/cloudBackup'
+import { fetchWithRetry, responseToDownloadResult } from './httpRetry'
+import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
+import { isBackupAbortError } from '~/utils/backupCodec'
 import { decrypt } from '~/utils/encryption'
 
 export class WebDAVAdapter extends BaseCloudAdapter {
@@ -33,25 +39,31 @@ export class WebDAVAdapter extends BaseCloudAdapter {
   /**
    * WebDAVディレクトリを作成
    */
-  private async ensureDirectory(url: string, authHeader: string): Promise<void> {
+  private async ensureDirectory(url: string, authHeader: string, signal?: AbortSignal): Promise<void> {
     try {
-      // PROPFINDでディレクトリの存在確認
-      const checkResponse = await fetch(url, {
-        method: 'PROPFIND',
-        headers: {
-          Authorization: authHeader,
-          Depth: '0',
-        },
-      })
-
-      // ディレクトリが存在しない場合は作成
-      if (checkResponse.status === 404) {
-        const mkcolResponse = await fetch(url, {
-          method: 'MKCOL',
+      const checkResponse = await fetchWithRetry(
+        () => fetch(url, {
+          method: 'PROPFIND',
           headers: {
             Authorization: authHeader,
+            Depth: '0',
           },
-        })
+          signal,
+        }),
+        { signal },
+      )
+
+      if (checkResponse.status === 404) {
+        const mkcolResponse = await fetchWithRetry(
+          () => fetch(url, {
+            method: 'MKCOL',
+            headers: {
+              Authorization: authHeader,
+            },
+            signal,
+          }),
+          { signal },
+        )
 
         if (!mkcolResponse.ok && mkcolResponse.status !== 405) { // 405は既に存在する場合
           throw new Error(`ディレクトリの作成に失敗しました: ${mkcolResponse.status}`)
@@ -59,15 +71,32 @@ export class WebDAVAdapter extends BaseCloudAdapter {
       }
     }
     catch (error) {
+      if (isBackupAbortError(error) || signal?.aborted) {
+        throw error
+      }
       console.error('ディレクトリの作成/確認中にエラー:', error)
       // エラーは無視して続行（既に存在する可能性がある）
     }
   }
 
+  private async tryDeleteOnUserCancel(fileUrl: string, authHeader: string): Promise<void> {
+    try {
+      await fetch(fileUrl, {
+        method: 'DELETE',
+        headers: {
+          Authorization: authHeader,
+        },
+      })
+    }
+    catch {
+      // クリーンアップ失敗は元のキャンセルエラーを優先するため握り潰す
+    }
+  }
+
   /**
-   * データをアップロード
+   * バイナリバックアップをアップロード
    */
-  async upload(data: BackupData, filename: string): Promise<string> {
+  async upload(payload: CloudUploadPayload, options: CloudTransferOptions = {}): Promise<string> {
     const endpoint = this.config.endpoint
     if (!endpoint) {
       throw new Error('エンドポイントが設定されていません')
@@ -78,33 +107,50 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     // tasket-backupsディレクトリを確保
     const baseUrl = endpoint.endsWith('/') ? endpoint : `${endpoint}/`
     const dirUrl = `${baseUrl}tasket-backups`
-    await this.ensureDirectory(dirUrl, authHeader)
+    await this.ensureDirectory(dirUrl, authHeader, options.signal)
 
-    // ファイルをアップロード
-    const fileUrl = `${dirUrl}/${filename}`
-    const body = JSON.stringify(data, null, 2)
+    // ファイルをアップロード（Content-Encoding は付けずバイナリとして保存）
+    const fileUrl = `${dirUrl}/${payload.filename}`
 
-    const response = await fetch(fileUrl, {
-      method: 'PUT',
-      headers: {
-        'Authorization': authHeader,
-        'Content-Type': 'application/json',
-      },
-      body,
-    })
+    let response: Response
+    try {
+      response = await fetchWithRetry(
+        () => fetch(fileUrl, {
+          method: 'PUT',
+          headers: {
+            'Authorization': authHeader,
+            'Content-Type': payload.contentType,
+          },
+          body: payload.blob,
+          signal: options.signal,
+        }),
+        { signal: options.signal },
+      )
+    }
+    catch (error) {
+      // ユーザーによる明示的キャンセル時のみ、途中生成ファイルの残留を抑えるためベストエフォートで DELETE を試みる。
+      // ネットワーク断・応答消失時はサーバー側で正常完了している可能性があるため DELETE しない。
+      if (isBackupAbortError(error) || options.signal?.aborted) {
+        await this.tryDeleteOnUserCancel(fileUrl, authHeader)
+      }
+      throw error
+    }
 
     if (!response.ok) {
       const errorText = await response.text()
+      if (response.status === 413) {
+        throw new Error(`サーバーのアップロードサイズ上限（HTTP 413）を超過しました: ${errorText}`)
+      }
       throw new Error(`アップロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    return `tasket-backups/${filename}`
+    return `tasket-backups/${payload.filename}`
   }
 
   /**
-   * データをダウンロード
+   * データをストリームとしてダウンロード
    */
-  async download(path: string): Promise<BackupData> {
+  async download(path: string, options: CloudTransferOptions = {}): Promise<CloudDownloadResult> {
     const endpoint = this.config.endpoint
     if (!endpoint) {
       throw new Error('エンドポイントが設定されていません')
@@ -114,24 +160,27 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     const baseUrl = endpoint.endsWith('/') ? endpoint : `${endpoint}/`
     const fileUrl = `${baseUrl}${path}`
 
-    const response = await fetch(fileUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: authHeader,
-      },
-    })
+    const response = await fetchWithRetry(
+      () => fetch(fileUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: authHeader,
+        },
+        signal: options.signal,
+      }),
+      { signal: options.signal },
+    )
 
     if (!response.ok) {
       const errorText = await response.text()
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    const data = await response.json()
-    return data as BackupData
+    return await responseToDownloadResult(response)
   }
 
   /**
-   * バックアップファイルのリストを取得
+   * バックアップファイルのリストを取得（.json および .json.gz 双方に対応）
    */
   async list(): Promise<Array<{ path: string, size: number, lastModified: Date }>> {
     const endpoint = this.config.endpoint
@@ -143,7 +192,7 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     const baseUrl = endpoint.endsWith('/') ? endpoint : `${endpoint}/`
     const dirUrl = `${baseUrl}tasket-backups`
 
-    const response = await fetch(dirUrl, {
+    const response = await fetchWithRetry(() => fetch(dirUrl, {
       method: 'PROPFIND',
       headers: {
         'Authorization': authHeader,
@@ -157,7 +206,7 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     <D:getlastmodified/>
   </D:prop>
 </D:propfind>`,
-    })
+    }))
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -195,9 +244,17 @@ export class WebDAVAdapter extends BaseCloudAdapter {
 
       // ファイル名を抽出
       const pathParts = href.split('/')
-      const fileName = pathParts[pathParts.length - 1]
-      if (!fileName || fileName === 'tasket-backups') {
+      const rawFileName = pathParts[pathParts.length - 1]
+      if (!rawFileName || rawFileName === 'tasket-backups') {
         continue
+      }
+
+      let fileName = rawFileName
+      try {
+        fileName = decodeURIComponent(rawFileName)
+      }
+      catch {
+        fileName = rawFileName
       }
 
       const propstatElement = responseElement.getElementsByTagNameNS('DAV:', 'propstat')[0]

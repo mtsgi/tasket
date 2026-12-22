@@ -91,6 +91,7 @@ export default defineNuxtConfig({
         'mdi:sleep', 'mdi:heart', 'mdi:walk', 'mdi:trophy', 'mdi:trophy-outline', 'mdi:crown',
         'mdi:flag-variant', 'mdi:sprout', 'mdi:star-four-points', 'mdi:calendar-today',
         'mdi:calendar-check', 'mdi:check', 'mdi:minus', 'mdi:replay',
+        'mdi:loading', 'mdi:zip-box-outline',
       ],
     },
   },

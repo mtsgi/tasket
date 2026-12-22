@@ -6,15 +6,33 @@
 import RoutineManager from '~/components/shared/RoutineManager.vue'
 import PWAInstallSection from '~/components/shared/PWAInstallSection.vue'
 import CloudBackupManager from '~/components/settings/CloudBackupManager.vue'
+import BackupProgressBanner from '~/components/settings/BackupProgressBanner.vue'
 import { loadSampleData } from '~/utils/sampleData'
-import { exportFileOnAndroid, isAndroidNativeApp, isNativeApp } from '~/utils/healthConnect'
+import { isNativeApp } from '~/utils/healthConnect'
 import { useRouter } from 'vue-router'
 import { DailyActivityParseError } from '~/utils/streak'
-import { applyBackupData, BackupCategoryConflictError, createBackupData, getBackupCategoryConflicts, prepareBackupData } from '~/utils/backupData'
+import {
+  applyBackupData,
+  BackupCategoryConflictError,
+  getBackupCategoryConflicts,
+  prepareBackupData,
+  releasePreparedBackupReferences,
+} from '~/utils/backupData'
 import type { CategoryConflict, CategoryConflictResolution } from '~/utils/backupData'
+import {
+  BackupCodecError,
+  decodeBackupBlob,
+  isBackupAbortError,
+  isGzipCompressionSupported,
+  throwIfAborted,
+  type BackupFormat,
+  type BackupProgress,
+} from '~/utils/backupCodec'
+import { BackupBusyError, runWithBackupLock } from '~/utils/backupLock'
+import { exportLocalBackup } from '~/utils/localBackupExport'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import BackupCategoryConflictModal from '~/components/settings/BackupCategoryConflictModal.vue'
-import { deleteDB } from '~/utils/db'
+import { deleteDB, getItemsCount } from '~/utils/db'
 import { useStreakStore } from '~/stores/streak'
 
 const itemsStore = useItemsStore()
@@ -35,8 +53,20 @@ const isNative = isNativeApp()
 // ファイル入力用ref
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
-// インポート処理中フラグ
+// gzip圧縮サポート判定と既定エクスポート形式（対応環境では圧縮JSONを推奨・既定）
+const gzipSupported = ref(true)
+const exportFormat = ref<BackupFormat>('gzip')
+
+// アイテム件数（メニュー画面で写真全量をメモリ展開せずに判定するため軽量カウントを使用）
+const existingItemsCount = ref(0)
+
+// ローカルバックアップ操作状態
+const isExporting = ref(false)
 const isImporting = ref(false)
+const localProgress = ref<BackupProgress | null>(null)
+const canCancelLocal = ref(false)
+let localAbortController: AbortController | null = null
+
 const categoryConflicts = shallowRef<CategoryConflict[] | null>(null)
 let resolveCategoryConflicts: ((value: CategoryConflictResolution[] | null) => void) | undefined
 
@@ -53,7 +83,29 @@ function finishCategoryConflicts(resolutions: CategoryConflictResolution[] | nul
   categoryConflicts.value = null
 }
 
-onBeforeUnmount(() => finishCategoryConflicts(null))
+function cancelLocalOperation() {
+  if (!canCancelLocal.value) return
+  localAbortController?.abort()
+}
+
+function attachBeforeUnloadGuard(): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const handler = (event: BeforeUnloadEvent) => {
+    event.preventDefault()
+    event.returnValue = ''
+  }
+  window.addEventListener('beforeunload', handler)
+  return () => {
+    window.removeEventListener('beforeunload', handler)
+  }
+}
+
+onBeforeUnmount(() => {
+  if (canCancelLocal.value) {
+    localAbortController?.abort()
+  }
+  finishCategoryConflicts(null)
+})
 
 // データ削除処理中フラグ
 const isClearingData = ref(false)
@@ -61,8 +113,18 @@ const isClearingData = ref(false)
 // サンプルデータ追加中フラグ
 const isLoadingSampleData = ref(false)
 
+// ローカル・クラウド横断の多重操作防止フラグ
+const isAnyBackupBusy = computed(() =>
+  isExporting.value
+  || isImporting.value
+  || isClearingData.value
+  || cloudBackupStore.isOperating
+  || streakStore.isAutoCheckInSuspended,
+)
+
 // 通知メッセージ
 const notification = ref<{ type: 'success' | 'error', message: string } | null>(null)
+let notificationTimer: ReturnType<typeof setTimeout> | undefined
 
 /**
  * チュートリアルを開始
@@ -76,39 +138,74 @@ function openTutorial() {
  */
 function showNotification(type: 'success' | 'error', message: string) {
   notification.value = { type, message }
-  setTimeout(() => {
+  clearTimeout(notificationTimer)
+  notificationTimer = setTimeout(() => {
     notification.value = null
-  }, 3000)
+  }, 4000)
+}
+
+function formatBackupError(error: unknown, fallbackKey: string): string {
+  if (error instanceof BackupBusyError) return t(error.i18nKey)
+  if (error instanceof BackupCodecError) return t(error.i18nKey)
+  if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError) {
+    return t(error.i18nKey)
+  }
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+    return t('端末の保存容量が不足しています')
+  }
+  if (isBackupAbortError(error)) {
+    return t('処理がキャンセルされました')
+  }
+  return error instanceof Error ? error.message : t(fallbackKey)
+}
+
+async function refreshItemsCount() {
+  try {
+    existingItemsCount.value = await getItemsCount()
+  }
+  catch {
+    existingItemsCount.value = itemsStore.items.length
+  }
 }
 
 /**
- * データをJSON形式でエクスポート（日課、日課ログ、日タイトル、アプリ設定、健康データを含む）
+ * データをエクスポート（既定: gzip圧縮JSON .json.gz / 切替: 非圧縮JSON .json）
  */
 async function exportData() {
-  try {
-    const exportPayload = await createBackupData()
-    const jsonContent = JSON.stringify(exportPayload, null, 2)
-    const filename = `tasket-backup-${new Date().toISOString().split('T')[0]}.json`
+  if (isAnyBackupBusy.value) return
 
-    if (isAndroidNativeApp()) {
-      await exportFileOnAndroid(filename, jsonContent, 'application/json')
+  const controller = new AbortController()
+  localAbortController = controller
+  isExporting.value = true
+  canCancelLocal.value = true
+  localProgress.value = { stage: 'reading', indeterminate: true }
+
+  try {
+    const result = await runWithBackupLock('local-export', async () => {
+      return await exportLocalBackup({
+        preferredFormat: exportFormat.value,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          localProgress.value = progress
+        },
+      })
+    })
+
+    if (result.fellBackFromGzip) {
+      showNotification('success', t('このブラウザは圧縮に非対応のため非圧縮JSONでエクスポートしました'))
     }
     else {
-      const blob = new Blob([jsonContent], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = filename
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      showNotification('success', t('データのエクスポートが完了しました'))
     }
-
-    showNotification('success', t('データのエクスポートが完了しました'))
   }
-  catch {
-    showNotification('error', t('エクスポートに失敗しました'))
+  catch (error) {
+    showNotification('error', formatBackupError(error, 'エクスポートに失敗しました'))
+  }
+  finally {
+    localAbortController = null
+    isExporting.value = false
+    canCancelLocal.value = false
+    localProgress.value = null
   }
 }
 
@@ -116,11 +213,12 @@ async function exportData() {
  * インポートファイル選択ダイアログを開く
  */
 function openImportDialog() {
+  if (isAnyBackupBusy.value) return
   fileInputRef.value?.click()
 }
 
 /**
- * JSONファイルからデータをインポート
+ * バックアップファイル（.json.gz / .json）からデータをインポート
  */
 async function importData(event: Event) {
   const input = event.target as HTMLInputElement
@@ -128,59 +226,105 @@ async function importData(event: Event) {
 
   if (!file) return
 
+  const controller = new AbortController()
+  localAbortController = controller
   isImporting.value = true
+  canCancelLocal.value = true
+  localProgress.value = { stage: 'decompressing', indeterminate: true }
+  let removeBeforeUnload = () => {}
 
   try {
-    const data = prepareBackupData(JSON.parse(await file.text()))
-    await itemsStore.fetchItems({ force: true })
-    const existingCount = itemsStore.items.length
-    if (existingCount > 0 && !confirm(
-      t('現在{count}件のアイテムがあります。\nインポートすると{importCount}件のアイテムが追加されます。\n続行しますか？', {
-        count: existingCount,
-        importCount: data.items.length,
-      }),
-    )) return
+    await runWithBackupLock('local-import', async () => {
+      // 1. マジックバイト自動判別・解凍・厳格UTF-8デコード・JSONパース（ここまで既存DB無変更）
+      const decoded = await decodeBackupBlob(file, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          localProgress.value = progress
+        },
+      })
 
-    // 選択画面が開いている間に別タブで定義が変わった場合は、最新の定義で確認する。
-    while (true) {
-      const conflicts = await getBackupCategoryConflicts(data)
-      const resolutions = conflicts.length ? await chooseCategoryConflicts(conflicts) : []
-      if (!resolutions) return
-      try {
-        await streakStore.runWithAutoCheckInSuspended(async () => {
-          await applyBackupData(data, 'merge', resolutions)
-          if (data.settings.length || data.categories) {
-            await settingsStore.loadSettings()
-            await lockStore.loadSettings()
-            await tutorialStore.loadTutorialState()
-          }
-          dayTitlesStore.$reset()
-          await Promise.all([
-            categoryStore.fetchCategories(),
-            presetsStore.fetchPresets(),
-            itemsStore.fetchItems({ force: true }),
-            healthDataStore.fetchHealthData({ force: true }),
-            routinesStore.fetchAllRoutines(),
-            routinesStore.fetchAllRoutineLogs(),
-          ])
-        })
-        break
+      localProgress.value = { stage: 'validating', indeterminate: true }
+      throwIfAborted(controller.signal)
+
+      const data = prepareBackupData(decoded.data)
+      decoded.data = null
+      throwIfAborted(controller.signal)
+
+      const existingCount = await getItemsCount()
+      const importCount = data.items.length
+      if (existingCount > 0 && !confirm(
+        t('現在{count}件のアイテムがあります。\nインポートすると{importCount}件のアイテムが追加されます。\n続行しますか？', {
+          count: existingCount,
+          importCount,
+        }),
+      )) {
+        releasePreparedBackupReferences(data)
+        return
       }
-      catch (error) {
-        if (!(error instanceof BackupCategoryConflictError)) throw error
-        showNotification('error', t(error.i18nKey))
+
+      // 選択画面が開いている間に別タブで定義が変わった場合は、最新の定義で確認する。
+      while (true) {
+        throwIfAborted(controller.signal)
+        const conflicts = await getBackupCategoryConflicts(data)
+        const resolutions = conflicts.length ? await chooseCategoryConflicts(conflicts) : []
+        if (!resolutions) {
+          releasePreparedBackupReferences(data)
+          return
+        }
+        throwIfAborted(controller.signal)
+
+        const shouldReloadSettings = data.settings.length > 0 || Boolean(data.categories)
+
+        try {
+          // DB反映フェーズ開始: 整合性保護のためキャンセル無効化＋離脱警告
+          canCancelLocal.value = false
+          localProgress.value = { stage: 'applying', indeterminate: true }
+          removeBeforeUnload = attachBeforeUnloadGuard()
+
+          await streakStore.runWithAutoCheckInSuspended(async () => {
+            await applyBackupData(data, 'merge', resolutions, { signal: controller.signal })
+            // DB反映後に検証済みオブジェクト参照を解放してから Pinia ストアを再読込する
+            releasePreparedBackupReferences(data)
+
+            if (shouldReloadSettings) {
+              await settingsStore.loadSettings()
+              await lockStore.loadSettings()
+              await tutorialStore.loadTutorialState()
+            }
+            dayTitlesStore.$reset()
+            await Promise.all([
+              categoryStore.fetchCategories(),
+              presetsStore.fetchPresets(),
+              itemsStore.fetchItems({ force: true }),
+              healthDataStore.fetchHealthData({ force: true }),
+              routinesStore.fetchAllRoutines(),
+              routinesStore.fetchAllRoutineLogs(),
+            ])
+          })
+          break
+        }
+        catch (error) {
+          removeBeforeUnload()
+          removeBeforeUnload = () => {}
+          canCancelLocal.value = true
+          if (!(error instanceof BackupCategoryConflictError)) throw error
+          showNotification('error', t(error.i18nKey))
+        }
       }
-    }
-    showNotification('success', t('{count}件のアイテムをインポートしました', { count: data.items.length }))
+
+      await refreshItemsCount()
+      showNotification('success', t('{count}件のアイテムをインポートしました', { count: importCount }))
+    })
   }
   catch (e) {
-    const message = e instanceof DailyActivityParseError || e instanceof ExpenseCategoryError
-      ? t(e.i18nKey)
-      : e instanceof Error ? e.message : t('インポートに失敗しました')
-    showNotification('error', message)
+    showNotification('error', formatBackupError(e, 'インポートに失敗しました'))
   }
   finally {
+    removeBeforeUnload()
+    localAbortController = null
     isImporting.value = false
+    canCancelLocal.value = false
+    localProgress.value = null
     // ファイル入力をリセット
     if (input) input.value = ''
   }
@@ -190,36 +334,40 @@ async function importData(event: Event) {
  * すべてのデータを削除
  */
 async function clearAllData() {
+  if (isAnyBackupBusy.value) return
+
   const confirmed = confirm(t('本当にすべてのデータを削除しますか？\nこの操作は取り消せません。\n事前にエクスポートすることをお勧めします。'))
 
   if (!confirmed) return
 
   isClearingData.value = true
   try {
-    await streakStore.runWithAutoCheckInSuspended(async () => {
-      // IndexedDBデータベースを完全に削除（他タブでブロックされた場合は完了まで待機）
-      await deleteDB()
+    await runWithBackupLock('clear-all-data', async () => {
+      await streakStore.runWithAutoCheckInSuspended(async () => {
+        // IndexedDBデータベースを完全に削除（他タブでブロックされた場合は完了まで待機）
+        await deleteDB()
 
-      // すべてのPiniaストアをリセット
-      itemsStore.$reset()
-      routinesStore.$reset()
-      dayTitlesStore.$reset()
-      presetsStore.$reset()
-      categoryStore.$reset()
-      healthDataStore.$reset()
-      cloudBackupStore.$reset()
-      tutorialStore.$reset()
-      settingsStore.$reset()
-      lockStore.$reset()
-      streakStore.$reset()
+        // すべてのPiniaストアをリセット
+        itemsStore.$reset()
+        routinesStore.$reset()
+        dayTitlesStore.$reset()
+        presetsStore.$reset()
+        categoryStore.$reset()
+        healthDataStore.$reset()
+        cloudBackupStore.$reset()
+        tutorialStore.$reset()
+        settingsStore.$reset()
+        lockStore.$reset()
+        streakStore.$reset()
 
-      // ページをリロードして完全にクリアされた状態にする
-      window.location.reload()
-    }, { reevaluateAfter: false })
+        // ページをリロードして完全にクリアされた状態にする
+        window.location.reload()
+      }, { reevaluateAfter: false })
+    })
   }
   catch (error) {
     console.error('データの削除に失敗しました:', error)
-    showNotification('error', t('データの削除に失敗しました'))
+    showNotification('error', formatBackupError(error, 'データの削除に失敗しました'))
   }
   finally {
     isClearingData.value = false
@@ -231,8 +379,9 @@ async function clearAllData() {
  */
 async function addSampleData() {
   // 既存データを確認
-  const existingCount = itemsStore.items.length
+  const existingCount = await getItemsCount()
   if (existingCount > 0) {
+    existingItemsCount.value = existingCount
     showNotification('error', t('既にデータが存在するため、サンプルデータを追加できません'))
     return
   }
@@ -247,6 +396,7 @@ async function addSampleData() {
     await routinesStore.fetchAllRoutines()
     await presetsStore.fetchPresets()
     await healthDataStore.fetchHealthData({ force: true })
+    await refreshItemsCount()
 
     showNotification(
       'success',
@@ -268,8 +418,12 @@ async function addSampleData() {
 }
 
 // 初期化
-onMounted(() => {
-  itemsStore.fetchItems()
+onMounted(async () => {
+  gzipSupported.value = isGzipCompressionSupported()
+  if (!gzipSupported.value) {
+    exportFormat.value = 'json'
+  }
+  await refreshItemsCount()
 })
 
 function goBack() {
@@ -397,21 +551,55 @@ function goBack() {
         {{ $t('データ管理') }}
       </h2>
       <p class="section-description">
-        {{ $t('アプリのデータをJSONファイルとしてバックアップ・復元できます。') }}
+        {{ $t('アプリのデータを圧縮JSON（.json.gz）またはJSON（.json）ファイルとしてバックアップ・復元できます。') }}
       </p>
+
+      <BackupProgressBanner
+        v-if="localProgress"
+        :progress="localProgress"
+        :can-cancel="canCancelLocal"
+        @cancel="cancelLocalOperation"
+      />
+
+      <div class="export-format-selector">
+        <label for="backup-export-format">{{ $t('エクスポート形式') }}</label>
+        <select
+          id="backup-export-format"
+          v-model="exportFormat"
+          :disabled="isAnyBackupBusy"
+        >
+          <option
+            value="gzip"
+            :disabled="!gzipSupported"
+          >
+            {{ $t('圧縮JSON (.json.gz) - 推奨') }}
+          </option>
+          <option value="json">
+            {{ $t('非圧縮JSON (.json)') }}
+          </option>
+        </select>
+        <p
+          v-if="!gzipSupported"
+          class="format-fallback-note"
+        >
+          {{ $t('このブラウザは圧縮形式に非対応のため非圧縮JSONのみ選択できます') }}
+        </p>
+      </div>
+
       <div class="menu-buttons">
         <UiButton
           variant="secondary"
           block
+          :disabled="isAnyBackupBusy"
           @click="exportData"
         >
           <Icon name="mdi:export" />
-          {{ $t('エクスポート') }}
+          {{ isExporting ? $t('エクスポート中') + '...' : $t('エクスポート') }}
         </UiButton>
         <UiButton
           variant="secondary"
           block
-          :disabled="isImporting || isClearingData || streakStore.isAutoCheckInSuspended"
+          :disabled="isAnyBackupBusy"
           @click="openImportDialog"
         >
           <Icon name="mdi:import" />
@@ -420,14 +608,14 @@ function goBack() {
         <input
           ref="fileInputRef"
           type="file"
-          accept=".json"
+          accept=".json,.gz,.json.gz,application/json,application/gzip,application/x-gzip,application/octet-stream"
           style="display: none"
           @change="importData"
         >
         <UiButton
           variant="primary"
           block
-          :disabled="isLoadingSampleData || itemsStore.items.length > 0"
+          :disabled="isLoadingSampleData || existingItemsCount > 0 || isAnyBackupBusy"
           @click="addSampleData"
         >
           <Icon name="mdi:lightbulb-on" />
@@ -437,7 +625,7 @@ function goBack() {
       <div class="sample-data-info">
         <Icon name="mdi:information-outline" />
         <span>
-          {{ itemsStore.items.length > 0 ? $t('既にデータが存在するため、サンプルデータを追加できません') : $t('サンプルデータには、TODO・収入・支出・日課・プリセットの例が含まれます') }}
+          {{ existingItemsCount > 0 ? $t('既にデータが存在するため、サンプルデータを追加できません') : $t('サンプルデータには、TODO・収入・支出・日課・プリセットの例が含まれます') }}
         </span>
       </div>
       <div class="danger-zone">
@@ -448,7 +636,7 @@ function goBack() {
         <UiButton
           variant="danger"
           block
-          :disabled="isClearingData || isImporting || streakStore.isAutoCheckInSuspended"
+          :disabled="isAnyBackupBusy"
           @click="clearAllData"
         >
           <Icon name="mdi:delete-forever" />
@@ -566,6 +754,54 @@ function goBack() {
   // ダークモード対応
   .dark-mode & {
     color: #b0b0b0;
+  }
+}
+
+.export-format-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+
+  label {
+    font-size: 13px;
+    font-weight: 500;
+    color: #555;
+
+    .dark-mode & {
+      color: #b0b0b0;
+    }
+  }
+
+  select {
+    width: 100%;
+    padding: 8px 12px;
+    border: 1px solid #e0e0e0;
+    border-radius: 8px;
+    font-size: 14px;
+    background-color: #fff;
+    color: #333;
+
+    &:focus {
+      outline: none;
+      border-color: #4a90d9;
+    }
+
+    .dark-mode & {
+      background-color: #2a2a2a;
+      border-color: #444;
+      color: #e0e0e0;
+    }
+  }
+
+  .format-fallback-note {
+    margin: 0;
+    font-size: 12px;
+    color: #888;
+
+    .dark-mode & {
+      color: #aaa;
+    }
   }
 }
 

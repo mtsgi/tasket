@@ -90,6 +90,10 @@ const manuals: Record<CloudProvider, { title: string, steps: string[] }> = {
       '• <strong>リージョン：</strong> データセンターの地域（例: us-east-1, ap-northeast-1）',
       '  - Cloudflare R2: auto （リージョン指定不要）',
       '• <strong>バケット名：</strong> データを保存するバケットの名前',
+      '',
+      '<strong>📦 圧縮形式（.json.gz）について：</strong>',
+      '• 新規バックアップは既定で gzip 圧縮（.json.gz）として保存され、容量と通信量を削減します（単一PUT最大 5 GiB）。',
+      '• 旧形式の非圧縮バックアップ（.json）も一覧に表示され、そのまま復元できます。',
     ],
   },
   'webdav': {
@@ -129,10 +133,11 @@ const manuals: Record<CloudProvider, { title: string, steps: string[] }> = {
       '• <strong>ユーザー名：</strong> アカウントのユーザー名またはメールアドレス',
       '• <strong>パスワード：</strong> アプリパスワードまたはアカウントパスワード',
       '',
-      '<strong>⚠️ セキュリティに関する注意：</strong>',
+      '<strong>⚠️ セキュリティ・大容量バックアップに関する注意：</strong>',
       '• 可能な限りアプリ専用パスワードを使用してください',
       '• アカウントパスワードの直接使用は避けることを推奨します',
       '• HTTPSを使用した安全な接続を確保してください',
+      '• サーバーやリバースプロキシ側でアップロードサイズ上限（例: nginx client_max_body_size）が設定されている場合、大容量バックアップで HTTP 413 エラーとなることがあります',
     ],
   },
   'custom': {

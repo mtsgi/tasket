@@ -4,12 +4,17 @@
  * クラウドストレージへのバックアップ・復元を管理
  */
 import { useCloudBackupStore } from '~/stores/cloudBackup'
+import { useStreakStore } from '~/stores/streak'
 import { DailyActivityParseError } from '~/utils/streak'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
-import type { CloudBackupConfig, CloudProvider } from '~/types/cloudBackup'
+import { BackupCodecError, isBackupAbortError } from '~/utils/backupCodec'
+import { BackupBusyError } from '~/utils/backupLock'
+import type { CloudBackupCompression, CloudBackupConfig, CloudProvider } from '~/types/cloudBackup'
 import ProviderSetupManual from './ProviderSetupManual.vue'
+import BackupProgressBanner from './BackupProgressBanner.vue'
 
 const cloudBackupStore = useCloudBackupStore()
+const streakStore = useStreakStore()
 const { t } = useI18n()
 
 // モーダル状態
@@ -21,8 +26,9 @@ const showHistoryModal = ref(false)
 // フォーム状態
 const editingConfig = ref<CloudBackupConfig | null>(null)
 const isTestingConnection = ref(false)
-const isBackingUp = ref(false)
-const isRestoring = ref(false)
+const isBackingUp = computed(() => cloudBackupStore.activeOperation === 'backup')
+const isRestoring = computed(() => cloudBackupStore.activeOperation === 'restore')
+const isBusy = computed(() => cloudBackupStore.isOperating || streakStore.isAutoCheckInSuspended)
 
 // フォームデータ
 const formData = ref({
@@ -36,6 +42,7 @@ const formData = ref({
   isEnabled: true,
   autoBackup: false,
   autoBackupInterval: 24,
+  compression: 'gzip' as CloudBackupCompression,
 })
 
 // バックアップファイル一覧
@@ -45,15 +52,40 @@ const selectedConfigId = ref<string | null>(null)
 
 // 通知
 const notification = ref<{ type: 'success' | 'error', message: string } | null>(null)
+let notificationTimer: ReturnType<typeof setTimeout> | undefined
 
 /**
  * 通知を表示
  */
 function showNotification(type: 'success' | 'error', message: string) {
   notification.value = { type, message }
-  setTimeout(() => {
+  clearTimeout(notificationTimer)
+  notificationTimer = setTimeout(() => {
     notification.value = null
-  }, 3000)
+  }, 4000)
+}
+
+function formatCloudError(error: unknown, fallbackKey: string): string {
+  if (error instanceof BackupBusyError) return t(error.i18nKey)
+  if (error instanceof BackupCodecError) return t(error.i18nKey)
+  if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError) {
+    return t(error.i18nKey)
+  }
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+    return t('端末の保存容量が不足しています')
+  }
+  if (isBackupAbortError(error)) {
+    return t('処理がキャンセルされました')
+  }
+  return error instanceof Error ? error.message : t(fallbackKey)
+}
+
+function isCompressedBackupPath(path: string): boolean {
+  return path.toLowerCase().endsWith('.gz')
+}
+
+function cancelCloudOperation() {
+  cloudBackupStore.cancelCurrentOperation()
 }
 
 /**
@@ -73,6 +105,7 @@ function openConfigModal(config?: CloudBackupConfig) {
       isEnabled: config.isEnabled,
       autoBackup: config.autoBackup,
       autoBackupInterval: config.autoBackupInterval || 24,
+      compression: config.compression ?? 'gzip',
     }
   }
   else {
@@ -88,6 +121,7 @@ function openConfigModal(config?: CloudBackupConfig) {
       isEnabled: true,
       autoBackup: false,
       autoBackupInterval: 24,
+      compression: 'gzip',
     }
   }
   showConfigModal.value = true
@@ -118,6 +152,7 @@ async function saveConfig() {
         isEnabled: formData.value.isEnabled,
         autoBackup: formData.value.autoBackup,
         autoBackupInterval: formData.value.autoBackupInterval,
+        compression: formData.value.compression,
       })
     }
     else {
@@ -201,16 +236,13 @@ async function testConnection() {
  * バックアップを実行
  */
 async function runBackup(configId: string) {
+  if (isBusy.value) return
   try {
-    isBackingUp.value = true
     await cloudBackupStore.backup(configId, 'manual')
     showNotification('success', t('バックアップに成功しました'))
   }
-  catch {
-    showNotification('error', t('バックアップに失敗しました'))
-  }
-  finally {
-    isBackingUp.value = false
+  catch (e) {
+    showNotification('error', formatCloudError(e, 'バックアップに失敗しました'))
   }
 }
 
@@ -218,8 +250,10 @@ async function runBackup(configId: string) {
  * 復元モーダルを開く
  */
 async function openRestoreModal(configId: string) {
+  if (isBusy.value) return
   try {
-    backupFiles.value = await cloudBackupStore.listBackupFiles(configId)
+    backupFiles.value = (await cloudBackupStore.listBackupFiles(configId))
+      .sort((a, b) => new Date(b.lastModified).getTime() - new Date(a.lastModified).getTime())
     selectedBackupFile.value = null
     selectedConfigId.value = configId
     showRestoreModal.value = true
@@ -233,6 +267,8 @@ async function openRestoreModal(configId: string) {
  * バックアップから復元
  */
 async function restore() {
+  if (isBusy.value) return
+
   if (!selectedConfigId.value) {
     showNotification('error', t('設定を選択してください'))
     return
@@ -247,19 +283,12 @@ async function restore() {
   if (!confirmed) return
 
   try {
-    isRestoring.value = true
     await cloudBackupStore.restore(selectedConfigId.value, selectedBackupFile.value)
     showNotification('success', t('復元に成功しました'))
     showRestoreModal.value = false
   }
   catch (e) {
-    const message = e instanceof DailyActivityParseError || e instanceof ExpenseCategoryError
-      ? t(e.i18nKey)
-      : t('復元に失敗しました')
-    showNotification('error', message)
-  }
-  finally {
-    isRestoring.value = false
+    showNotification('error', formatCloudError(e, '復元に失敗しました'))
   }
 }
 
@@ -330,6 +359,13 @@ onMounted(() => {
   </Teleport>
 
   <div class="cloud-backup">
+    <BackupProgressBanner
+      v-if="cloudBackupStore.operationProgress"
+      :progress="cloudBackupStore.operationProgress"
+      :can-cancel="cloudBackupStore.canCancel"
+      @cancel="cancelCloudOperation"
+    />
+
     <!-- 設定一覧 -->
     <div class="configs-section">
       <div class="section-header">
@@ -340,6 +376,7 @@ onMounted(() => {
         <UiButton
           variant="primary"
           size="small"
+          :disabled="isBusy"
           @click="openConfigModal()"
         >
           <Icon name="mdi:plus" />
@@ -373,6 +410,9 @@ onMounted(() => {
               <span class="config-provider">
                 {{ getProviderDisplayName(config.provider) }}
               </span>
+              <span class="config-compression">
+                {{ config.compression === 'none' ? $t('非圧縮 (.json)') : $t('圧縮 (.json.gz)') }}
+              </span>
             </div>
             <div class="config-status">
               <span
@@ -392,7 +432,10 @@ onMounted(() => {
               <Icon name="mdi:clock-outline" />
               <span>{{ $t('最終バックアップ') }}: {{ formatDateTime(config.last_backup_at) }}</span>
             </div>
-            <div class="config-detail">
+            <div
+              v-if="config.bucket"
+              class="config-detail"
+            >
               <Icon name="mdi:server" />
               <span>{{ config.bucket }}</span>
             </div>
@@ -402,16 +445,16 @@ onMounted(() => {
             <UiButton
               variant="primary"
               size="small"
-              :disabled="isBackingUp || !config.isEnabled"
+              :disabled="isBusy || !config.isEnabled"
               @click="runBackup(config.id)"
             >
               <Icon name="mdi:cloud-upload" />
-              {{ isBackingUp ? $t('バックアップ中') + '...' : $t('バックアップを実行') }}
+              {{ isBackingUp && cloudBackupStore.activeConfigId === config.id ? $t('バックアップ中') + '...' : $t('バックアップを実行') }}
             </UiButton>
             <UiButton
               variant="secondary"
               size="small"
-              :disabled="!config.isEnabled"
+              :disabled="isBusy || !config.isEnabled"
               @click="openRestoreModal(config.id)"
             >
               <Icon name="mdi:cloud-download" />
@@ -420,6 +463,7 @@ onMounted(() => {
             <UiButton
               variant="secondary"
               size="small"
+              :disabled="isBusy"
               @click="openConfigModal(config)"
             >
               <Icon name="mdi:pencil" />
@@ -428,6 +472,7 @@ onMounted(() => {
             <UiButton
               variant="danger"
               size="small"
+              :disabled="isBusy"
               @click="deleteConfig(config.id)"
             >
               <Icon name="mdi:delete" />
@@ -678,6 +723,21 @@ onMounted(() => {
         </template>
 
         <div class="form-group">
+          <label>{{ $t('バックアップ形式') }}</label>
+          <select v-model="formData.compression">
+            <option value="gzip">
+              {{ $t('圧縮JSON (.json.gz) - 推奨') }}
+            </option>
+            <option value="none">
+              {{ $t('非圧縮JSON (.json)') }}
+            </option>
+          </select>
+          <p class="form-help">
+            {{ $t('圧縮形式を使うと保存容量と通信量を削減できます（旧JSONファイルも復元可能です）') }}
+          </p>
+        </div>
+
+        <div class="form-group">
           <label class="checkbox-label">
             <input
               v-model="formData.isEnabled"
@@ -734,9 +794,16 @@ onMounted(() => {
     <UiModal
       :show="showRestoreModal"
       :title="$t('バックアップから復元')"
-      @close="showRestoreModal = false"
+      @close="!isRestoring && (showRestoreModal = false)"
     >
       <div class="restore-modal">
+        <BackupProgressBanner
+          v-if="isRestoring && cloudBackupStore.operationProgress"
+          :progress="cloudBackupStore.operationProgress"
+          :can-cancel="cloudBackupStore.canCancel"
+          @cancel="cancelCloudOperation"
+        />
+
         <p class="restore-description">
           {{ $t('バックアップファイルを選択して復元してください') }}
         </p>
@@ -758,10 +825,10 @@ onMounted(() => {
             :key="file.path"
             class="backup-file-item"
             :class="{ selected: selectedBackupFile === file.path }"
-            @click="selectedBackupFile = file.path"
+            @click="!isRestoring && (selectedBackupFile = file.path)"
           >
             <div class="file-icon">
-              <Icon name="mdi:file-document" />
+              <Icon :name="isCompressedBackupPath(file.path) ? 'mdi:zip-box-outline' : 'mdi:file-document'" />
             </div>
             <div class="file-info">
               <div class="file-name">
@@ -770,6 +837,12 @@ onMounted(() => {
               <div class="file-details">
                 <span>{{ formatDateTime(file.lastModified) }}</span>
                 <span>{{ formatFileSize(file.size) }}</span>
+                <span
+                  class="file-format-badge"
+                  :class="isCompressedBackupPath(file.path) ? 'gzip' : 'json'"
+                >
+                  {{ isCompressedBackupPath(file.path) ? $t('圧縮 (.json.gz)') : $t('非圧縮 (.json)') }}
+                </span>
               </div>
             </div>
             <div
@@ -784,7 +857,7 @@ onMounted(() => {
         <div class="restore-actions">
           <UiButton
             variant="primary"
-            :disabled="!selectedBackupFile || isRestoring || !selectedConfigId"
+            :disabled="!selectedBackupFile || isBusy || !selectedConfigId"
             @click="restore"
           >
             <Icon name="mdi:restore" />
@@ -950,6 +1023,36 @@ onMounted(() => {
   .dark-mode & {
     background-color: #333;
     color: #b0b0b0;
+  }
+}
+
+.config-compression {
+  font-size: 11px;
+  color: #4a90d9;
+  padding: 2px 8px;
+  margin-left: 6px;
+  background-color: rgba(74, 144, 217, 0.12);
+  border-radius: 4px;
+}
+
+.file-format-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+
+  &.gzip {
+    background-color: rgba(74, 144, 217, 0.12);
+    color: #4a90d9;
+  }
+
+  &.json {
+    background-color: #f5f5f5;
+    color: #666;
+
+    .dark-mode & {
+      background-color: #333;
+      color: #b0b0b0;
+    }
   }
 }
 
