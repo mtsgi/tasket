@@ -421,6 +421,7 @@ export async function exportStreamOnAndroid(
   let pending: Uint8Array[] = []
   let pendingSize = 0
   let bytesWritten = 0
+  let committed = false
 
   const flushPending = async () => {
     if (pendingSize === 0) return
@@ -483,7 +484,13 @@ export async function exportStreamOnAndroid(
     }
     await flushPending()
 
+    // 最終チャンク送信中にキャンセルされた場合、保存確定（finishFileExport）前に中断してクリーンアップする
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
     const finished = await plugin.finishFileExport({ sessionId })
+    committed = true
     return {
       saved: finished.saved,
       uri: finished.uri,
@@ -492,7 +499,9 @@ export async function exportStreamOnAndroid(
   }
   catch (error) {
     await reader.cancel().catch(() => {})
-    await plugin.abortFileExport({ sessionId }).catch(() => {})
+    if (!committed) {
+      await plugin.abortFileExport({ sessionId }).catch(() => {})
+    }
     throw error
   }
   finally {

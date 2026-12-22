@@ -205,4 +205,75 @@ describe('backupCodec', () => {
       decodeBackupStream(streamFromBytes(raw), { signal: controller.signal }),
     ).rejects.toBeInstanceOf(BackupCodecError)
   })
+
+  it('同期 JSON.parse 実行中にイベントループへ積まれたキャンセル操作を yield 経由で検知する', async () => {
+    const controller = new AbortController()
+    const raw = new TextEncoder().encode('{"version":10,"items":[]}')
+    const origParse = JSON.parse
+    vi.spyOn(JSON, 'parse').mockImplementationOnce((text) => {
+      const result = origParse(text)
+      // 同期処理中に UI クリック等のマクロタスクとしてキャンセルがキューへ積まれた状況を再現
+      setTimeout(() => controller.abort(), 0)
+      return result
+    })
+
+    await expect(
+      decodeBackupStream(streamFromBytes(raw), { signal: controller.signal }),
+    ).rejects.toMatchObject({
+      name: 'BackupCodecError',
+      code: 'ABORTED',
+    })
+  })
+
+  it('先頭に長い空白・改行と UTF-8 BOM を含む JSON および 1 バイト分割ストリームを正しく判別・復元する', async () => {
+    const bom = new Uint8Array([0xEF, 0xBB, 0xBF])
+    const leadingWhitespace = new TextEncoder().encode(`${' '.repeat(120)}\r\n\t${'\n '.repeat(60)}`)
+    const body = new TextEncoder().encode('{"version":10,"items":[{"id":"ws-1"}]}')
+    const combined = new Uint8Array(bom.byteLength + leadingWhitespace.byteLength + body.byteLength)
+    combined.set(bom, 0)
+    combined.set(leadingWhitespace, bom.byteLength)
+    combined.set(body, bom.byteLength + leadingWhitespace.byteLength)
+
+    // 1 バイトずつ分割されたストリームでも正しく JSON と判定できること
+    const decodedJson = await decodeBackupStream(streamFromBytes(combined, 1))
+    expect(decodedJson.detectedFormat).toBe('json')
+    expect(decodedJson.data).toEqual({ version: 10, items: [{ id: 'ws-1' }] })
+
+    // gzip も 1 バイト分割ストリームで正しく判別・解凍できること
+    const gzipped = await gzipBytes(body)
+    const decodedGzip = await decodeBackupStream(streamFromBytes(gzipped, 1))
+    expect(decodedGzip.detectedFormat).toBe('gzip')
+    expect(decodedGzip.data).toEqual({ version: 10, items: [{ id: 'ws-1' }] })
+  })
+
+  it('空白のみ・不完全な BOM・JSON オブジェクト以外の形式を INVALID_FORMAT で拒否する', async () => {
+    const invalidInputs = [
+      new Uint8Array([]),
+      new TextEncoder().encode('   \n\t\r\n   '),
+      new Uint8Array([0xEF, 0xBB]),
+      new Uint8Array([0xEF, 0xBB, 0xBF, 0x20, 0x0A]),
+      new TextEncoder().encode('   [1, 2, 3]'),
+      new TextEncoder().encode('<html>error</html>'),
+    ]
+
+    for (const input of invalidInputs) {
+      await expect(decodeBackupStream(streamFromBytes(input, 1))).rejects.toMatchObject({
+        name: 'BackupCodecError',
+        code: 'INVALID_FORMAT',
+      })
+    }
+  })
+
+  it('先頭空白の連続読み取り中にサイズ上限を超過した場合は SIZE_LIMIT_EXCEEDED で即中断する', async () => {
+    const hugeWhitespace = new TextEncoder().encode(`${' '.repeat(1024)}{"version":10}`)
+    await expect(
+      decodeBackupStream(streamFromBytes(hugeWhitespace, 16), {
+        maxCompressedBytes: 256,
+        maxDecompressedBytes: 256,
+      }),
+    ).rejects.toMatchObject({
+      name: 'BackupCodecError',
+      code: 'SIZE_LIMIT_EXCEEDED',
+    })
+  })
 })

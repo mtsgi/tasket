@@ -4,16 +4,20 @@
  * クラウドストレージへのバックアップ・復元を管理
  */
 import { useCloudBackupStore } from '~/stores/cloudBackup'
+import { useSettingsStore } from '~/stores/settings'
 import { useStreakStore } from '~/stores/streak'
 import { DailyActivityParseError } from '~/utils/streak'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import { BackupCodecError, isBackupAbortError } from '~/utils/backupCodec'
 import { BackupBusyError } from '~/utils/backupLock'
+import { isCloudTimeoutError } from '~/utils/cloudAdapters/httpRetry'
 import type { CloudBackupCompression, CloudBackupConfig, CloudProvider } from '~/types/cloudBackup'
 import ProviderSetupManual from './ProviderSetupManual.vue'
 import BackupProgressBanner from './BackupProgressBanner.vue'
+import BackupHistoryItem from './BackupHistoryItem.vue'
 
 const cloudBackupStore = useCloudBackupStore()
+const settingsStore = useSettingsStore()
 const streakStore = useStreakStore()
 const { t } = useI18n()
 
@@ -67,6 +71,7 @@ function showNotification(type: 'success' | 'error', message: string) {
 
 function formatCloudError(error: unknown, fallbackKey: string): string {
   if (error instanceof BackupBusyError) return t(error.i18nKey)
+  if (isCloudTimeoutError(error)) return t(error.i18nKey)
   if (error instanceof BackupCodecError) return t(error.i18nKey)
   if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError) {
     return t(error.i18nKey)
@@ -522,6 +527,7 @@ onMounted(() => {
     <UiModal
       :show="showHistoryModal"
       :title="$t('バックアップ履歴')"
+      :dark="settingsStore.darkMode"
       @close="showHistoryModal = false"
     >
       <div class="history-list">
@@ -537,6 +543,7 @@ onMounted(() => {
     <UiModal
       :show="showConfigModal"
       :title="editingConfig ? $t('バックアップ設定を編集') : $t('バックアップ設定を追加')"
+      :dark="settingsStore.darkMode"
       @close="closeConfigModal"
     >
       <div class="config-form">
@@ -570,7 +577,7 @@ onMounted(() => {
               {{ $t('AWS S3、MinIO、Wasabi、Cloudflare R2などのS3互換APIをサポート') }}
             </template>
             <template v-else-if="formData.provider === 'webdav'">
-              {{ $t('Nextcloud、ownCloud、Boxなどに対応') }}
+              {{ $t('Nextcloud、ownCloudなどのWebDAV対応ストレージ（Basic認証）に対応') }}
             </template>
             <template v-else-if="formData.provider === 'dropbox'">
               {{ $t('Dropboxを使用したクラウドバックアップ') }}
@@ -794,6 +801,7 @@ onMounted(() => {
     <UiModal
       :show="showRestoreModal"
       :title="$t('バックアップから復元')"
+      :dark="settingsStore.darkMode"
       @close="!isRestoring && (showRestoreModal = false)"
     >
       <div class="restore-modal">
@@ -871,9 +879,15 @@ onMounted(() => {
     <UiModal
       :show="showManualModal"
       :title="$t('セットアップマニュアル')"
+      :dark="settingsStore.darkMode"
+      size="large"
+      nested
       @close="closeManual"
     >
-      <ProviderSetupManual :provider="formData.provider" />
+      <ProviderSetupManual
+        :provider="formData.provider"
+        :endpoint="formData.endpoint"
+      />
     </UiModal>
   </div>
 </template>

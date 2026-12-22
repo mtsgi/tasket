@@ -8,7 +8,13 @@
  *   CDN/ブラウザの自動解凍による二重解凍を防止する
  */
 import { BaseCloudAdapter } from './BaseCloudAdapter'
-import { fetchWithRetry, responseToDownloadResult } from './httpRetry'
+import {
+  computeUploadTimeoutMs,
+  DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchWithRetry,
+  METADATA_TIMEOUT_MS,
+  responseToDownloadResult,
+} from './httpRetry'
 import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
 import { decrypt } from '~/utils/encryption'
 
@@ -17,10 +23,19 @@ const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD'
 
 export class S3CompatibleAdapter extends BaseCloudAdapter {
   private config: CloudBackupConfig
+  private readonly uploadTimeoutMs?: number
+  private readonly downloadIdleTimeoutMs: number
+  private readonly metadataTimeoutMs: number
 
-  constructor(config: CloudBackupConfig) {
+  constructor(
+    config: CloudBackupConfig,
+    options: { uploadTimeoutMs?: number, downloadIdleTimeoutMs?: number, metadataTimeoutMs?: number } = {},
+  ) {
     super()
     this.config = config
+    this.uploadTimeoutMs = options.uploadTimeoutMs
+    this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS
+    this.metadataTimeoutMs = options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS
   }
 
   /**
@@ -241,10 +256,11 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     const path = `tasket-backups/${payload.filename}`
     const url = `${endpoint}/${bucket}/${path}`
     const isHttps = new URL(url).protocol === 'https:'
+    const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
 
     const sendSignedPut = async (payloadHash: string, body: Blob | ArrayBuffer): Promise<Response> => {
       return await fetchWithRetry(
-        async () => {
+        async (timedSignal) => {
           const { url: signedUrl, headers } = await this.signRequest('PUT', url, {
             payloadHash,
             contentType: payload.contentType,
@@ -255,10 +271,10 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
             body,
             mode: 'cors',
             credentials: 'omit',
-            signal: options.signal,
+            signal: timedSignal,
           })
         },
-        { signal: options.signal },
+        { signal: options.signal, timeoutMs: uploadTimeoutMs },
       )
     }
 
@@ -320,17 +336,17 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     const url = `${endpoint}/${bucket}/${path}`
 
     const response = await fetchWithRetry(
-      async () => {
+      async (timedSignal) => {
         const { url: signedUrl, headers } = await this.signRequest('GET', url)
         return await fetch(signedUrl, {
           method: 'GET',
           headers,
           mode: 'cors',
           credentials: 'omit',
-          signal: options.signal,
+          signal: timedSignal,
         })
       },
-      { signal: options.signal },
+      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs },
     )
 
     if (!response.ok) {
@@ -344,7 +360,10 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    return await responseToDownloadResult(response)
+    return await responseToDownloadResult(response, {
+      idleTimeoutMs: this.downloadIdleTimeoutMs,
+      signal: options.signal,
+    })
   }
 
   /**
@@ -362,15 +381,19 @@ export class S3CompatibleAdapter extends BaseCloudAdapter {
     const prefix = encodeURIComponent('tasket-backups/')
     const url = `${endpoint}/${bucket}?list-type=2&prefix=${prefix}`
 
-    const response = await fetchWithRetry(async () => {
-      const { url: signedUrl, headers } = await this.signRequest('GET', url)
-      return await fetch(signedUrl, {
-        method: 'GET',
-        headers,
-        mode: 'cors',
-        credentials: 'omit',
-      })
-    })
+    const response = await fetchWithRetry(
+      async (timedSignal) => {
+        const { url: signedUrl, headers } = await this.signRequest('GET', url)
+        return await fetch(signedUrl, {
+          method: 'GET',
+          headers,
+          mode: 'cors',
+          credentials: 'omit',
+          signal: timedSignal,
+        })
+      },
+      { timeoutMs: this.metadataTimeoutMs },
+    )
 
     if (!response.ok) {
       const errorText = await response.text()

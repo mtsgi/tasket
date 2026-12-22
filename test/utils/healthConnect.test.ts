@@ -572,5 +572,32 @@ describe('healthConnect utilities', () => {
       expect(plugin.abortFileExport).toHaveBeenCalledWith({ sessionId: 'sess-android-err' })
       expect(plugin.finishFileExport).not.toHaveBeenCalled()
     })
+
+    it('最終チャンク送信中にキャンセルされた場合は finishFileExport を呼ばず abortFileExport で中断する', async () => {
+      const controller = new AbortController()
+      const plugin = {
+        beginFileExport: vi.fn().mockResolvedValue({ sessionId: 'sess-android-cancel' }),
+        writeFileExportChunk: vi.fn().mockImplementation(async () => {
+          // 最終チャンク送信中にユーザーキャンセルが発生した状況を再現
+          controller.abort()
+          return { bytesWritten: 16 }
+        }),
+        finishFileExport: vi.fn().mockResolvedValue({ saved: true, uri: 'content://downloads/2', bytesWritten: 16 }),
+        abortFileExport: vi.fn().mockResolvedValue({ aborted: true }),
+      }
+
+      const stream = new Blob([new Uint8Array(16)]).stream()
+      await expect(
+        exportStreamOnAndroid('backup.json.gz', 'application/gzip', stream, {
+          chunkBytes: 32,
+          signal: controller.signal,
+          plugin,
+        }),
+      ).rejects.toThrow()
+
+      expect(plugin.writeFileExportChunk).toHaveBeenCalledTimes(1)
+      expect(plugin.finishFileExport).not.toHaveBeenCalled()
+      expect(plugin.abortFileExport).toHaveBeenCalledWith({ sessionId: 'sess-android-cancel' })
+    })
   })
 })

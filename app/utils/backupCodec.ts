@@ -2,9 +2,10 @@
  * バックアップ共通コーデック（gzip 圧縮・解凍・マジックバイト判別・サイズ上限監視）
  *
  * - 標準 Web API（CompressionStream / DecompressionStream）のみを使用（ゼロ依存）
- * - 拡張子や HTTP Content-Encoding に依存せず、実データ先頭バイトから形式を判別
+ * - 拡張子や HTTP Content-Encoding に依存せず、実データの最初の有効バイトまで走査して形式を判別
  * - エクスポート（圧縮前）・インポート/復元（解凍後）の両方で共通上限 512 MiB を強制
  * - 不正 UTF-8 による U+FFFD 置換を防ぐため TextDecoder('utf-8', { fatal: true }) を使用
+ * - 同期 JSON.parse 完了後にイベントループへ制御を戻し、UI からのキャンセル操作を確実に反映する
  */
 
 export type BackupFormat = 'gzip' | 'json'
@@ -78,7 +79,6 @@ export const MAX_COMPRESSED_DOWNLOAD_BYTES = 513 * 1024 * 1024
 
 const GZIP_MAGIC_0 = 0x1F
 const GZIP_MAGIC_1 = 0x8B
-const PEEK_MIN_BYTES = 16
 
 export function isGzipCompressionSupported(): boolean {
   return typeof CompressionStream === 'function'
@@ -86,6 +86,14 @@ export function isGzipCompressionSupported(): boolean {
 
 export function isGzipDecompressionSupported(): boolean {
   return typeof DecompressionStream === 'function'
+}
+
+/**
+ * イベントループ（マクロタスクキュー）へ制御を1ターン戻し、
+ * 同期処理（JSON.parse / prepareBackupData 等）中に発生した UI キャンセルイベントを処理可能にする。
+ */
+export function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0))
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {
@@ -132,31 +140,35 @@ export function utf8ByteLength(value: string): number {
   return bytes
 }
 
+function isJsonAsciiWhitespace(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0A || byte === 0x0D
+}
+
 /**
- * 先頭バイト列からバックアップ形式を判別する（拡張子や Content-Type に依存しない）。
+ * バイト列からバックアップ形式を判別する（拡張子や Content-Type に依存しない）。
  * - 0x1f 0x8b -> 'gzip'
- * - 任意 UTF-8 BOM + 任意空白の後に '{' -> 'json'
+ * - 任意 UTF-8 BOM + 任意長の空白/改行の後に '{' -> 'json'
  * - それ以外 -> 'unknown'
  */
-export function detectBackupFormatFromBytes(prefix: Uint8Array): BackupFormat | 'unknown' {
-  if (prefix.length >= 2 && prefix[0] === GZIP_MAGIC_0 && prefix[1] === GZIP_MAGIC_1) {
+export function detectBackupFormatFromBytes(bytes: Uint8Array): BackupFormat | 'unknown' {
+  if (bytes.length >= 2 && bytes[0] === GZIP_MAGIC_0 && bytes[1] === GZIP_MAGIC_1) {
     return 'gzip'
   }
 
   let offset = 0
   // UTF-8 BOM (EF BB BF) をスキップ
   if (
-    prefix.length >= 3
-    && prefix[0] === 0xEF
-    && prefix[1] === 0xBB
-    && prefix[2] === 0xBF
+    bytes.length >= 3
+    && bytes[0] === 0xEF
+    && bytes[1] === 0xBB
+    && bytes[2] === 0xBF
   ) {
     offset = 3
   }
 
-  while (offset < prefix.length) {
-    const byte = prefix[offset]
-    if (byte === 0x20 || byte === 0x09 || byte === 0x0A || byte === 0x0D) {
+  while (offset < bytes.length) {
+    const byte = bytes[offset]!
+    if (isJsonAsciiWhitespace(byte)) {
       offset += 1
       continue
     }
@@ -164,6 +176,73 @@ export function detectBackupFormatFromBytes(prefix: Uint8Array): BackupFormat | 
   }
 
   return 'unknown'
+}
+
+/**
+ * ストリーム先頭を固定長で打ち切らず、gzip マジックバイト・UTF-8 BOM・任意長の空白/改行を
+ * 考慮しながら最初の有効文字が確定するまで段階的に判定するステートマシン。
+ */
+class StreamFormatSniffer {
+  private readonly head: number[] = []
+  private headerResolved = false
+  private result: BackupFormat | 'unknown' | 'pending' = 'pending'
+
+  get format(): BackupFormat | 'unknown' | 'pending' {
+    return this.result
+  }
+
+  feed(chunk: Uint8Array): BackupFormat | 'unknown' | 'pending' {
+    if (this.result !== 'pending') return this.result
+
+    for (let i = 0; i < chunk.byteLength; i++) {
+      const byte = chunk[i]!
+      if (!this.headerResolved) {
+        this.head.push(byte)
+        if (this.head.length === 1) {
+          // 1バイト目: gzip (0x1F) または BOM (0xEF) の可能性があるため後続待ち
+          if (byte === GZIP_MAGIC_0 || byte === 0xEF) continue
+          this.headerResolved = true
+          if (isJsonAsciiWhitespace(byte)) continue
+          this.result = byte === 0x7B ? 'json' : 'unknown'
+          return this.result
+        }
+        if (this.head.length === 2) {
+          if (this.head[0] === GZIP_MAGIC_0) {
+            this.headerResolved = true
+            this.result = byte === GZIP_MAGIC_1 ? 'gzip' : 'unknown'
+            return this.result
+          }
+          // head[0] === 0xEF の場合、BOM 2バイト目 (0xBB) なら3バイト目待ち、違えば即 unknown
+          if (byte === 0xBB) continue
+          this.headerResolved = true
+          this.result = 'unknown'
+          return this.result
+        }
+        if (this.head.length === 3) {
+          this.headerResolved = true
+          if (this.head[0] === 0xEF && this.head[1] === 0xBB && byte === 0xBF) {
+            // 有効な UTF-8 BOM を消費完了。以降は空白スキップへ
+            continue
+          }
+          this.result = 'unknown'
+          return this.result
+        }
+      }
+      else {
+        if (isJsonAsciiWhitespace(byte)) continue
+        this.result = byte === 0x7B ? 'json' : 'unknown'
+        return this.result
+      }
+    }
+
+    return this.result
+  }
+
+  finalizeEof(): BackupFormat | 'unknown' {
+    if (this.result !== 'pending') return this.result
+    this.result = 'unknown'
+    return this.result
+  }
 }
 
 export function getBackupFormatMeta(format: BackupFormat): {
@@ -405,10 +484,10 @@ async function safeCancelStream(stream: ReadableStream<Uint8Array>): Promise<voi
 
 /**
  * ReadableStream からバックアップを読み取り、
- * 1. 先頭バイトのマジックバイト判別（HTTP 自動解凍済み JSON の二重解凍も防止）
+ * 1. BOM・任意長の空白/改行を考慮した最初の有効文字までのストリーミング形式判別
  * 2. 受信ストリーム上限（513 MiB）および解凍後上限（512 MiB）のリアルタイム監視
  * 3. 厳格 UTF-8 デコード（fatal: true により不正 UTF-8 の U+FFFD 置換を防止）
- * 4. JSON.parse およびパース直後のキャンセル確認
+ * 4. JSON.parse およびイベントループ制御返却後のキャンセル確認
  * を順に実行する。
  */
 export async function decodeBackupStream(
@@ -437,52 +516,43 @@ export async function decodeBackupStream(
   const initialChunks: Uint8Array[] = []
   let receivedBytes = 0
   let streamFinishedDuringPeek = false
+  const sniffer = new StreamFormatSniffer()
+  // 先頭空白が続く間は非圧縮JSON側の上限（maxDecompressedBytes）も超えないよう保護する
+  const peekLimit = Math.min(maxCompressedBytes, maxDecompressedBytes)
 
   try {
-    // 先頭 PEEK_MIN_BYTES バイト以上が集まるまで先読み（最大でも最初の1〜数チャンクのみ）
-    while (receivedBytes < PEEK_MIN_BYTES) {
+    while (sniffer.format === 'pending') {
       throwIfAborted(signal)
       const { value, done } = await reader.read()
       if (done) {
         streamFinishedDuringPeek = true
+        sniffer.finalizeEof()
         break
       }
       if (value && value.byteLength > 0) {
         receivedBytes += value.byteLength
-        if (receivedBytes > maxCompressedBytes) {
+        const limitNow = receivedBytes <= 2 ? maxCompressedBytes : peekLimit
+        if (receivedBytes > limitNow) {
           await reader.cancel().catch(() => {})
           throw new BackupCodecError('SIZE_LIMIT_EXCEEDED', 'バックアップファイルのサイズが上限を超えています')
         }
         initialChunks.push(value)
+        sniffer.feed(value)
       }
     }
   }
   catch (error) {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
+    if (error instanceof BackupCodecError) throw error
     if (isBackupAbortError(error) || signal?.aborted) {
       throw new BackupCodecError('ABORTED', '処理がキャンセルされました')
     }
     throw error
   }
 
-  if (receivedBytes === 0) {
-    reader.releaseLock()
-    throw new BackupCodecError('INVALID_FORMAT', '無効なファイル形式です')
-  }
-
-  const peekLen = Math.min(receivedBytes, 64)
-  const peekBytes = new Uint8Array(peekLen)
-  let copied = 0
-  for (const chunk of initialChunks) {
-    const take = Math.min(chunk.byteLength, peekLen - copied)
-    peekBytes.set(chunk.subarray(0, take), copied)
-    copied += take
-    if (copied >= peekLen) break
-  }
-
-  const detectedFormat = detectBackupFormatFromBytes(peekBytes)
-  if (detectedFormat === 'unknown') {
+  const detectedFormat = sniffer.format === 'pending' ? sniffer.finalizeEof() : sniffer.format
+  if (receivedBytes === 0 || detectedFormat === 'unknown') {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
     throw new BackupCodecError('INVALID_FORMAT', '無効なファイル形式です')
@@ -635,6 +705,9 @@ export async function decodeBackupStream(
     if (error instanceof BackupCodecError) {
       throw error
     }
+    if (error instanceof Error && error.name === 'CloudTimeoutError') {
+      throw error
+    }
     if (isBackupAbortError(error) || signal?.aborted) {
       throw new BackupCodecError('ABORTED', '処理がキャンセルされました')
     }
@@ -679,7 +752,8 @@ export async function decodeBackupStream(
     jsonText = ''
   }
 
-  // 同期 JSON.parse 完了直後にもキャンセル状態を再確認する
+  // 同期 JSON.parse 中にキューされた UI キャンセルイベントを処理できるようイベントループへ1ターン譲る
+  await yieldToEventLoop()
   throwIfAborted(signal)
 
   return {

@@ -4,7 +4,14 @@ import { S3CompatibleAdapter } from '~/utils/cloudAdapters/S3CompatibleAdapter'
 import { WebDAVAdapter } from '~/utils/cloudAdapters/WebDAVAdapter'
 import { computeDropboxContentHash, DropboxAdapter } from '~/utils/cloudAdapters/DropboxAdapter'
 import { AZURE_API_VERSION, AzureBlobAdapter } from '~/utils/cloudAdapters/AzureBlobAdapter'
-import { fetchWithRetry } from '~/utils/cloudAdapters/httpRetry'
+import {
+  CloudTimeoutError,
+  computeUploadTimeoutMs,
+  fetchWithRetry,
+  isCloudTimeoutError,
+  withStreamIdleTimeout,
+} from '~/utils/cloudAdapters/httpRetry'
+import { isBackupAbortError } from '~/utils/backupCodec'
 import { encrypt } from '~/utils/encryption'
 
 function makePayload(content: string | Uint8Array, filename = 'tasket-backup-2026-12-22.json.gz', contentType: 'application/gzip' | 'application/json' = 'application/gzip'): CloudUploadPayload {
@@ -25,6 +32,17 @@ function makeBaseConfig(overrides: Partial<CloudBackupConfig>): CloudBackupConfi
     updated_at: now,
     ...overrides,
   }
+}
+
+function makeHangingFetch(onCall?: (url: string, init?: RequestInit) => void) {
+  return vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    onCall?.(url, init)
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new DOMException('Aborted', 'AbortError'))
+      }, { once: true })
+    })
+  })
 }
 
 beforeEach(() => {
@@ -59,6 +77,56 @@ describe('httpRetry', () => {
     const controller = new AbortController()
     controller.abort()
     await expect(fetchWithRetry(async () => new Response('ok'), { signal: controller.signal })).rejects.toThrow()
+  })
+
+  it('タイムアウトを CloudTimeoutError としてユーザーキャンセルと区別し、リトライ後に上限到達で送出する', async () => {
+    let attempts = 0
+    const err = await fetchWithRetry(
+      timedSignal => new Promise<Response>((_resolve, reject) => {
+        attempts += 1
+        timedSignal.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      }),
+      { maxRetries: 1, baseDelayMs: 1, timeoutMs: 20 },
+    ).catch(e => e)
+
+    expect(attempts).toBe(2)
+    expect(err).toBeInstanceOf(CloudTimeoutError)
+    expect(isCloudTimeoutError(err)).toBe(true)
+    expect(isBackupAbortError(err)).toBe(false)
+
+    // ユーザーキャンセルはタイムアウトではなく AbortError として即座に中断する
+    const controller = new AbortController()
+    let cancelAttempts = 0
+    const cancelErr = await fetchWithRetry(
+      timedSignal => new Promise<Response>((_resolve, reject) => {
+        cancelAttempts += 1
+        timedSignal.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+        setTimeout(() => controller.abort(), 5)
+      }),
+      { maxRetries: 2, baseDelayMs: 1, timeoutMs: 500, signal: controller.signal },
+    ).catch(e => e)
+
+    expect(cancelAttempts).toBe(1)
+    expect(isCloudTimeoutError(cancelErr)).toBe(false)
+    expect(isBackupAbortError(cancelErr)).toBe(true)
+  })
+
+  it('withStreamIdleTimeout は無通信が継続した場合のみ CloudTimeoutError で中断し、大容量アップロードタイムアウトはサイズに応じて延長される', async () => {
+    expect(computeUploadTimeoutMs(1024)).toBeGreaterThanOrEqual(120_000)
+    expect(computeUploadTimeoutMs(200 * 1024 * 1024)).toBeGreaterThan(computeUploadTimeoutMs(10 * 1024 * 1024))
+
+    const stalled = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {})
+      },
+    })
+    const wrapped = withStreamIdleTimeout(stalled, 25)
+    const reader = wrapped.getReader()
+    await expect(reader.read()).rejects.toBeInstanceOf(CloudTimeoutError)
   })
 })
 
@@ -168,9 +236,13 @@ describe('S3CompatibleAdapter', () => {
 
 describe('WebDAVAdapter', () => {
   it('ネットワークエラー（応答消失）時は正常なバックアップ誤削除を防ぐため DELETE を送信しない', async () => {
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void) => {
-      fn()
-      return 0 as unknown as ReturnType<typeof setTimeout>
+    const origSetTimeout = globalThis.setTimeout
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, delay?: number) => {
+      // リトライバックオフ（数秒）のみ短縮し、タイムアウトタイマー（30秒〜）は即発火させない
+      if (typeof delay === 'number' && delay < 10_000) {
+        return origSetTimeout(fn, 1)
+      }
+      return origSetTimeout(fn, delay)
     }) as typeof setTimeout)
 
     const config = makeBaseConfig({
@@ -189,6 +261,37 @@ describe('WebDAVAdapter', () => {
 
     const adapter = new WebDAVAdapter(config)
     await expect(adapter.upload(makePayload('{"version":10}'))).rejects.toThrow('Network lost')
+    expect(methods).not.toContain('DELETE')
+  })
+
+  it('PUT がタイムアウトした場合は CloudTimeoutError を送出し、正常保存済みファイルの誤削除を防ぐため DELETE を送信しない', async () => {
+    const origSetTimeout = globalThis.setTimeout
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, delay?: number) => {
+      if (typeof delay === 'number' && delay >= 1000 && delay < 10_000) {
+        return origSetTimeout(fn, 1)
+      }
+      return origSetTimeout(fn, delay)
+    }) as typeof setTimeout)
+
+    const config = makeBaseConfig({
+      provider: 'webdav',
+      endpoint: 'https://dav.example.com/files',
+      accessKeyId: await encrypt('user'),
+      secretAccessKey: await encrypt('pass'),
+    })
+    const methods: string[] = []
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      methods.push(init?.method || 'GET')
+      if (init?.method === 'PROPFIND') return Promise.resolve(new Response('', { status: 207 }))
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      })
+    }))
+
+    const adapter = new WebDAVAdapter(config, { uploadTimeoutMs: 20 })
+    await expect(adapter.upload(makePayload('{"version":10}'))).rejects.toBeInstanceOf(CloudTimeoutError)
     expect(methods).not.toContain('DELETE')
   })
 
@@ -214,6 +317,27 @@ describe('WebDAVAdapter', () => {
     const adapter = new WebDAVAdapter(config)
     await expect(adapter.upload(makePayload('{"version":10}'), { signal: controller.signal })).rejects.toThrow()
     expect(methods).toContain('DELETE')
+  })
+
+  it('PUT 開始前（PROPFIND 中）のキャンセルでは DELETE を送信しない', async () => {
+    const config = makeBaseConfig({
+      provider: 'webdav',
+      endpoint: 'https://dav.example.com/files',
+      accessKeyId: await encrypt('user'),
+      secretAccessKey: await encrypt('pass'),
+    })
+    const controller = new AbortController()
+    const methods: string[] = []
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      methods.push(init?.method || 'GET')
+      controller.abort()
+      throw new DOMException('Aborted', 'AbortError')
+    }))
+
+    const adapter = new WebDAVAdapter(config)
+    await expect(adapter.upload(makePayload('{"version":10}'), { signal: controller.signal })).rejects.toThrow()
+    expect(methods).not.toContain('PUT')
+    expect(methods).not.toContain('DELETE')
   })
 
   it('HTTP 413 時はサイズ超過メッセージを返しリトライ・DELETE を行わない', async () => {
@@ -297,7 +421,7 @@ describe('DropboxAdapter', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     // 閾値10B・チャンク10Bで3チャンク（start:10B -> append_v2:10B -> finish:5B）をテスト
-    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10 })
+    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10, baseDelayMs: 1 })
     const progressCalls: Array<[number, number | undefined]> = []
     const remotePath = await adapter.upload(payload, {
       onProgress: (loaded, total) => progressCalls.push([loaded, total]),
@@ -308,6 +432,101 @@ describe('DropboxAdapter', () => {
     // get_metadata で完了確認できたため finish は重複再送されない
     expect(finishCallCount).toBe(1)
     expect(progressCalls.at(-1)).toEqual([25, 25])
+  })
+
+  it('finish 応答消失後の完了照合で content_hash が欠落している場合は完了扱いせず失敗する', async () => {
+    const config = makeBaseConfig({
+      provider: 'dropbox',
+      accessKeyId: await encrypt('dbx-token'),
+    })
+    const payload = makePayload(new Uint8Array(25), 'missing-hash.json.gz')
+
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/upload_session/start')) {
+        return new Response(JSON.stringify({ session_id: 'sess-missing-hash' }), { status: 200 })
+      }
+      if (url.endsWith('/upload_session/append_v2')) {
+        return new Response('', { status: 200 })
+      }
+      if (url.endsWith('/upload_session/finish')) {
+        return new Response(JSON.stringify({ error: { '.tag': 'closed' } }), { status: 409 })
+      }
+      if (url.endsWith('/files/get_metadata')) {
+        // size は一致するが content_hash が欠落している
+        return new Response(JSON.stringify({
+          path_display: '/tasket-backups/missing-hash.json.gz',
+          size: payload.size,
+        }), { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }))
+
+    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10, baseDelayMs: 1 })
+    await expect(adapter.upload(payload)).rejects.toThrow('アップロード完了処理に失敗しました')
+  })
+
+  it('finish 応答消失後の完了照合で content_hash が不一致の場合は完了扱いせず失敗する', async () => {
+    const config = makeBaseConfig({
+      provider: 'dropbox',
+      accessKeyId: await encrypt('dbx-token'),
+    })
+    const payload = makePayload(new Uint8Array(25), 'wrong-hash.json.gz')
+
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/upload_session/start')) {
+        return new Response(JSON.stringify({ session_id: 'sess-wrong-hash' }), { status: 200 })
+      }
+      if (url.endsWith('/upload_session/append_v2')) {
+        return new Response('', { status: 200 })
+      }
+      if (url.endsWith('/upload_session/finish')) {
+        return new Response(JSON.stringify({ error: { '.tag': 'closed' } }), { status: 409 })
+      }
+      if (url.endsWith('/files/get_metadata')) {
+        // size は一致するが content_hash が別ファイルのもの
+        return new Response(JSON.stringify({
+          path_display: '/tasket-backups/wrong-hash.json.gz',
+          size: payload.size,
+          content_hash: '0'.repeat(64),
+        }), { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }))
+
+    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10, baseDelayMs: 1 })
+    await expect(adapter.upload(payload)).rejects.toThrow('アップロード完了処理に失敗しました')
+  })
+
+  it('Upload Session の手動リトライ経路（append_v2）でタイムアウト時に CloudTimeoutError として再試行・送出する', async () => {
+    const config = makeBaseConfig({
+      provider: 'dropbox',
+      accessKeyId: await encrypt('dbx-token'),
+    })
+    const payload = makePayload(new Uint8Array(25), 'timeout-append.json.gz')
+    let appendCalls = 0
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith('/upload_session/start')) {
+        return Promise.resolve(new Response(JSON.stringify({ session_id: 'sess-timeout' }), { status: 200 }))
+      }
+      if (url.endsWith('/upload_session/append_v2')) {
+        appendCalls += 1
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      return Promise.resolve(new Response('', { status: 404 }))
+    }))
+
+    const adapter = new DropboxAdapter(config, {
+      singleUploadLimit: 10,
+      chunkSize: 10,
+      chunkTimeoutMs: 20,
+      baseDelayMs: 1,
+    })
+    await expect(adapter.upload(payload)).rejects.toBeInstanceOf(CloudTimeoutError)
+    expect(appendCalls).toBe(4) // 初回 + 3リトライ
   })
 
   it('Upload Session で append_v2 の correct_offset が期待値と不一致なら即座に失敗する', async () => {
@@ -328,7 +547,7 @@ describe('DropboxAdapter', () => {
       return new Response('', { status: 500 })
     }))
 
-    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10 })
+    const adapter = new DropboxAdapter(config, { singleUploadLimit: 10, chunkSize: 10, baseDelayMs: 1 })
     await expect(adapter.upload(payload)).rejects.toThrow('アップロードオフセットが一致しません')
   })
 })
@@ -368,5 +587,37 @@ describe('AzureBlobAdapter', () => {
     expect(commitCall.url).toContain('comp=blocklist')
     expect(commitCall.headers['x-ms-blob-content-type']).toBe('application/gzip')
     expect(String(commitCall.body)).toContain('<BlockList><Latest>')
+  })
+
+  it('S3 / Azure ダウンロード応答ヘッダ待機がタイムアウトすると CloudTimeoutError を送出する', async () => {
+    const origSetTimeout = globalThis.setTimeout
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, delay?: number) => {
+      if (typeof delay === 'number' && delay >= 1000 && delay < 10_000) {
+        return origSetTimeout(fn, 1)
+      }
+      return origSetTimeout(fn, delay)
+    }) as typeof setTimeout)
+
+    vi.stubGlobal('fetch', makeHangingFetch())
+
+    const s3Config = makeBaseConfig({
+      provider: 's3-compatible',
+      endpoint: 'https://account.r2.cloudflarestorage.com',
+      region: 'auto',
+      bucket: 'my-bucket',
+      accessKeyId: await encrypt('AKIA'),
+      secretAccessKey: await encrypt('SECRET'),
+    })
+    const s3Adapter = new S3CompatibleAdapter(s3Config, { downloadIdleTimeoutMs: 20 })
+    await expect(s3Adapter.download('tasket-backups/slow.json.gz')).rejects.toBeInstanceOf(CloudTimeoutError)
+
+    const azConfig = makeBaseConfig({
+      provider: 'azure-blob',
+      bucket: 'tasket-backups',
+      accessKeyId: await encrypt('myaccount'),
+      secretAccessKey: await encrypt('sv=2023-11-03&sig=abc'),
+    })
+    const azAdapter = new AzureBlobAdapter(azConfig, { downloadIdleTimeoutMs: 20 })
+    await expect(azAdapter.download('backups/slow.json.gz')).rejects.toBeInstanceOf(CloudTimeoutError)
   })
 })

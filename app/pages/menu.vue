@@ -25,9 +25,11 @@ import {
   isBackupAbortError,
   isGzipCompressionSupported,
   throwIfAborted,
+  yieldToEventLoop,
   type BackupFormat,
   type BackupProgress,
 } from '~/utils/backupCodec'
+import { isCloudTimeoutError } from '~/utils/cloudAdapters/httpRetry'
 import { BackupBusyError, runWithBackupLock } from '~/utils/backupLock'
 import { exportLocalBackup } from '~/utils/localBackupExport'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
@@ -146,6 +148,7 @@ function showNotification(type: 'success' | 'error', message: string) {
 
 function formatBackupError(error: unknown, fallbackKey: string): string {
   if (error instanceof BackupBusyError) return t(error.i18nKey)
+  if (isCloudTimeoutError(error)) return t(error.i18nKey)
   if (error instanceof BackupCodecError) return t(error.i18nKey)
   if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError) {
     return t(error.i18nKey)
@@ -248,7 +251,14 @@ async function importData(event: Event) {
 
       const data = prepareBackupData(decoded.data)
       decoded.data = null
-      throwIfAborted(controller.signal)
+
+      // 同期の JSON.parse / prepareBackupData 中にキューへ積まれた UI キャンセル操作を
+      // 処理できるようイベントループへ制御を戻してから確認・DB反映へ進む
+      await yieldToEventLoop()
+      if (controller.signal.aborted) {
+        releasePreparedBackupReferences(data)
+        throwIfAborted(controller.signal)
+      }
 
       const existingCount = await getItemsCount()
       const importCount = data.items.length
@@ -271,7 +281,13 @@ async function importData(event: Event) {
           releasePreparedBackupReferences(data)
           return
         }
-        throwIfAborted(controller.signal)
+
+        // 不可逆なDB反映フェーズへ入る直前にイベントループへ制御を戻しキャンセルを確認する
+        await yieldToEventLoop()
+        if (controller.signal.aborted) {
+          releasePreparedBackupReferences(data)
+          throwIfAborted(controller.signal)
+        }
 
         const shouldReloadSettings = data.settings.length > 0 || Boolean(data.categories)
 

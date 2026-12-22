@@ -27,6 +27,7 @@ import {
   encodeBackupPartsToBlob,
   isBackupAbortError,
   throwIfAborted,
+  yieldToEventLoop,
   type BackupFormat,
   type BackupProgress,
 } from '~/utils/backupCodec'
@@ -36,6 +37,7 @@ import { S3CompatibleAdapter } from '~/utils/cloudAdapters/S3CompatibleAdapter'
 import { WebDAVAdapter } from '~/utils/cloudAdapters/WebDAVAdapter'
 import { DropboxAdapter } from '~/utils/cloudAdapters/DropboxAdapter'
 import { AzureBlobAdapter } from '~/utils/cloudAdapters/AzureBlobAdapter'
+import { isCloudTimeoutError } from '~/utils/cloudAdapters/httpRetry'
 import type { BaseCloudAdapter } from '~/utils/cloudAdapters/BaseCloudAdapter'
 
 interface CloudBackupRuntime {
@@ -445,9 +447,11 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
             history.status = 'failed'
             history.error = isBackupAbortError(error)
               ? '処理がキャンセルされました'
-              : error instanceof BackupCodecError
+              : isCloudTimeoutError(error)
                 ? error.i18nKey
-                : error instanceof Error ? error.message : 'バックアップに失敗しました'
+                : error instanceof BackupCodecError
+                  ? error.i18nKey
+                  : error instanceof Error ? error.message : 'バックアップに失敗しました'
             await updateBackupHistory(history)
             await this.fetchHistories()
             throw error
@@ -517,8 +521,13 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
           const data = prepareBackupData(decoded.data)
           decoded.data = null
 
-          // DB反映直前にもキャンセル状態を確認する
-          throwIfAborted(controller.signal)
+          // 同期の JSON.parse / prepareBackupData 中に発生した UI キャンセル操作を
+          // 処理できるようイベントループへ制御を戻してから、不可逆な DB 反映へ移行する
+          await yieldToEventLoop()
+          if (controller.signal.aborted) {
+            releasePreparedBackupReferences(data)
+            throwIfAborted(controller.signal)
+          }
 
           // 4. DB反映開始（トランザクションの整合性保護のためキャンセルを無効化＋離脱警告）
           this.canCancel = false

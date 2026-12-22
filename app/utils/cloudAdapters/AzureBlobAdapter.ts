@@ -7,7 +7,15 @@
  * - 100 MiB 超: 決定論的固定長 blockId による冪等 Put Block（16 MiB 単位）+ Put Block List コミット
  */
 import { BaseCloudAdapter } from './BaseCloudAdapter'
-import { fetchWithRetry, responseToDownloadResult } from './httpRetry'
+import {
+  CHUNK_TRANSFER_TIMEOUT_MS,
+  computeUploadTimeoutMs,
+  createTimedAbortSignal,
+  DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchWithRetry,
+  METADATA_TIMEOUT_MS,
+  responseToDownloadResult,
+} from './httpRetry'
 import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
 import { throwIfAborted } from '~/utils/backupCodec'
 import { decrypt } from '~/utils/encryption'
@@ -21,19 +29,36 @@ function formatBlockId(index: number): string {
   return btoa(`blk-${String(index).padStart(6, '0')}`)
 }
 
+export interface AzureBlobAdapterOptions {
+  singleUploadLimit?: number
+  blockSize?: number
+  uploadTimeoutMs?: number
+  chunkTimeoutMs?: number
+  downloadIdleTimeoutMs?: number
+  metadataTimeoutMs?: number
+}
+
 export class AzureBlobAdapter extends BaseCloudAdapter {
   private config: CloudBackupConfig
   private readonly singleUploadLimit: number
   private readonly blockSize: number
+  private readonly uploadTimeoutMs?: number
+  private readonly chunkTimeoutMs: number
+  private readonly downloadIdleTimeoutMs: number
+  private readonly metadataTimeoutMs: number
 
   constructor(
     config: CloudBackupConfig,
-    options: { singleUploadLimit?: number, blockSize?: number } = {},
+    options: AzureBlobAdapterOptions = {},
   ) {
     super()
     this.config = config
     this.singleUploadLimit = options.singleUploadLimit ?? AZURE_SINGLE_UPLOAD_LIMIT
     this.blockSize = options.blockSize ?? AZURE_BLOCK_SIZE
+    this.uploadTimeoutMs = options.uploadTimeoutMs
+    this.chunkTimeoutMs = options.chunkTimeoutMs ?? CHUNK_TRANSFER_TIMEOUT_MS
+    this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS
+    this.metadataTimeoutMs = options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS
   }
 
   /**
@@ -70,8 +95,9 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     const baseUrl = `https://${accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`
 
     if (payload.size <= this.singleUploadLimit) {
+      const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
       const response = await fetchWithRetry(
-        () => fetch(baseUrl, {
+        timedSignal => fetch(baseUrl, {
           method: 'PUT',
           headers: {
             'x-ms-version': AZURE_API_VERSION,
@@ -79,9 +105,9 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
             'Content-Type': payload.contentType,
           },
           body: payload.blob,
-          signal: options.signal,
+          signal: timedSignal,
         }),
-        { signal: options.signal },
+        { signal: options.signal, timeoutMs: uploadTimeoutMs },
       )
 
       if (!response.ok) {
@@ -105,16 +131,16 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
       const blockUrl = `${baseUrl}&comp=block&blockid=${encodeURIComponent(blockId)}`
 
       const blockResponse = await fetchWithRetry(
-        () => fetch(blockUrl, {
+        timedSignal => fetch(blockUrl, {
           method: 'PUT',
           headers: {
             'x-ms-version': AZURE_API_VERSION,
             'Content-Type': 'application/octet-stream',
           },
           body: chunk,
-          signal: options.signal,
+          signal: timedSignal,
         }),
-        { signal: options.signal },
+        { signal: options.signal, timeoutMs: this.chunkTimeoutMs },
       )
 
       if (!blockResponse.ok) {
@@ -134,7 +160,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     const commitUrl = `${baseUrl}&comp=blocklist`
 
     const commitResponse = await fetchWithRetry(
-      () => fetch(commitUrl, {
+      timedSignal => fetch(commitUrl, {
         method: 'PUT',
         headers: {
           'x-ms-version': AZURE_API_VERSION,
@@ -142,9 +168,9 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
           'x-ms-blob-content-type': payload.contentType,
         },
         body: blockListXml,
-        signal: options.signal,
+        signal: timedSignal,
       }),
-      { signal: options.signal },
+      { signal: options.signal, timeoutMs: this.metadataTimeoutMs },
     )
 
     if (!commitResponse.ok) {
@@ -166,14 +192,14 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     const url = `https://${accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`
 
     const response = await fetchWithRetry(
-      () => fetch(url, {
+      timedSignal => fetch(url, {
         method: 'GET',
         headers: {
           'x-ms-version': AZURE_API_VERSION,
         },
-        signal: options.signal,
+        signal: timedSignal,
       }),
-      { signal: options.signal },
+      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs },
     )
 
     if (!response.ok) {
@@ -181,7 +207,10 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    return await responseToDownloadResult(response)
+    return await responseToDownloadResult(response, {
+      idleTimeoutMs: this.downloadIdleTimeoutMs,
+      signal: options.signal,
+    })
   }
 
   /**
@@ -194,12 +223,16 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
 
     const url = `https://${accountName}.blob.core.windows.net/${containerName}?${sasToken}&restype=container&comp=list&prefix=backups/`
 
-    const response = await fetchWithRetry(() => fetch(url, {
-      method: 'GET',
-      headers: {
-        'x-ms-version': AZURE_API_VERSION,
-      },
-    }))
+    const response = await fetchWithRetry(
+      timedSignal => fetch(url, {
+        method: 'GET',
+        headers: {
+          'x-ms-version': AZURE_API_VERSION,
+        },
+        signal: timedSignal,
+      }),
+      { timeoutMs: this.metadataTimeoutMs },
+    )
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -254,6 +287,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
    * 接続テスト
    */
   async testConnection(): Promise<boolean> {
+    const timed = createTimedAbortSignal(this.metadataTimeoutMs)
     try {
       const accountName = await this.getAccountName()
       const sasToken = await this.getSASToken()
@@ -267,6 +301,7 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
         headers: {
           'x-ms-version': AZURE_API_VERSION,
         },
+        signal: timed.signal,
       })
 
       return response.ok || response.status === 404 // コンテナが存在しなくても接続は成功
@@ -274,6 +309,9 @@ export class AzureBlobAdapter extends BaseCloudAdapter {
     catch (error) {
       console.error('接続テストに失敗しました:', error)
       return false
+    }
+    finally {
+      timed.cleanup()
     }
   }
 }

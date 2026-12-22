@@ -1,24 +1,41 @@
 /**
  * WebDAVストレージアダプター
- * WebDAV対応のクラウドストレージ（Nextcloud、ownCloud、Box、など）に対応
+ * Basic認証に対応したWebDAVストレージ（Nextcloud、ownCloud等）に対応
  *
  * - Content-Encoding は付与せずバイナリをそのまま PUT する
  * - 応答消失（ネットワーク断・タイムアウト等）時はサーバー側で保存が完了している可能性があるため
- *   誤削除を防ぐ目的で DELETE は送信しない。ユーザーが明示的にキャンセル（AbortError）した場合のみ
- *   ベストエフォートで DELETE クリーンアップを試みる。
+ *   誤削除を防ぐ目的で DELETE は送信しない。PUT 開始後にユーザーが明示的にキャンセル（options.signal.aborted）
+ *   した場合のみ、当該アップロード固有のファイルに対してベストエフォートで DELETE クリーンアップを試みる。
  */
 import { BaseCloudAdapter } from './BaseCloudAdapter'
-import { fetchWithRetry, responseToDownloadResult } from './httpRetry'
+import {
+  computeUploadTimeoutMs,
+  createTimedAbortSignal,
+  DOWNLOAD_IDLE_TIMEOUT_MS,
+  fetchWithRetry,
+  isCloudTimeoutError,
+  METADATA_TIMEOUT_MS,
+  responseToDownloadResult,
+} from './httpRetry'
 import type { CloudBackupConfig, CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
 import { isBackupAbortError } from '~/utils/backupCodec'
 import { decrypt } from '~/utils/encryption'
 
 export class WebDAVAdapter extends BaseCloudAdapter {
   private config: CloudBackupConfig
+  private readonly uploadTimeoutMs?: number
+  private readonly downloadIdleTimeoutMs: number
+  private readonly metadataTimeoutMs: number
 
-  constructor(config: CloudBackupConfig) {
+  constructor(
+    config: CloudBackupConfig,
+    options: { uploadTimeoutMs?: number, downloadIdleTimeoutMs?: number, metadataTimeoutMs?: number } = {},
+  ) {
     super()
     this.config = config
+    this.uploadTimeoutMs = options.uploadTimeoutMs
+    this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS
+    this.metadataTimeoutMs = options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS
   }
 
   /**
@@ -42,27 +59,27 @@ export class WebDAVAdapter extends BaseCloudAdapter {
   private async ensureDirectory(url: string, authHeader: string, signal?: AbortSignal): Promise<void> {
     try {
       const checkResponse = await fetchWithRetry(
-        () => fetch(url, {
+        timedSignal => fetch(url, {
           method: 'PROPFIND',
           headers: {
             Authorization: authHeader,
             Depth: '0',
           },
-          signal,
+          signal: timedSignal,
         }),
-        { signal },
+        { signal, timeoutMs: this.metadataTimeoutMs },
       )
 
       if (checkResponse.status === 404) {
         const mkcolResponse = await fetchWithRetry(
-          () => fetch(url, {
+          timedSignal => fetch(url, {
             method: 'MKCOL',
             headers: {
               Authorization: authHeader,
             },
-            signal,
+            signal: timedSignal,
           }),
-          { signal },
+          { signal, timeoutMs: this.metadataTimeoutMs },
         )
 
         if (!mkcolResponse.ok && mkcolResponse.status !== 405) { // 405は既に存在する場合
@@ -71,7 +88,7 @@ export class WebDAVAdapter extends BaseCloudAdapter {
       }
     }
     catch (error) {
-      if (isBackupAbortError(error) || signal?.aborted) {
+      if ((isBackupAbortError(error) || signal?.aborted) && !isCloudTimeoutError(error)) {
         throw error
       }
       console.error('ディレクトリの作成/確認中にエラー:', error)
@@ -80,16 +97,21 @@ export class WebDAVAdapter extends BaseCloudAdapter {
   }
 
   private async tryDeleteOnUserCancel(fileUrl: string, authHeader: string): Promise<void> {
+    const timed = createTimedAbortSignal(this.metadataTimeoutMs)
     try {
       await fetch(fileUrl, {
         method: 'DELETE',
         headers: {
           Authorization: authHeader,
         },
+        signal: timed.signal,
       })
     }
     catch {
       // クリーンアップ失敗は元のキャンセルエラーを優先するため握り潰す
+    }
+    finally {
+      timed.cleanup()
     }
   }
 
@@ -111,26 +133,32 @@ export class WebDAVAdapter extends BaseCloudAdapter {
 
     // ファイルをアップロード（Content-Encoding は付けずバイナリとして保存）
     const fileUrl = `${dirUrl}/${payload.filename}`
+    const uploadTimeoutMs = this.uploadTimeoutMs ?? computeUploadTimeoutMs(payload.size)
+    let putDispatched = false
 
     let response: Response
     try {
       response = await fetchWithRetry(
-        () => fetch(fileUrl, {
-          method: 'PUT',
-          headers: {
-            'Authorization': authHeader,
-            'Content-Type': payload.contentType,
-          },
-          body: payload.blob,
-          signal: options.signal,
-        }),
-        { signal: options.signal },
+        (timedSignal) => {
+          putDispatched = true
+          return fetch(fileUrl, {
+            method: 'PUT',
+            headers: {
+              'Authorization': authHeader,
+              'Content-Type': payload.contentType,
+            },
+            body: payload.blob,
+            signal: timedSignal,
+          })
+        },
+        { signal: options.signal, timeoutMs: uploadTimeoutMs },
       )
     }
     catch (error) {
-      // ユーザーによる明示的キャンセル時のみ、途中生成ファイルの残留を抑えるためベストエフォートで DELETE を試みる。
-      // ネットワーク断・応答消失時はサーバー側で正常完了している可能性があるため DELETE しない。
-      if (isBackupAbortError(error) || options.signal?.aborted) {
+      // PUT を実際に送出し、かつユーザーが明示的にキャンセル（options.signal.aborted）した場合のみ
+      // 当該アップロード固有ファイルの部分残留を抑えるためベストエフォートで DELETE を試みる。
+      // タイムアウト・ネットワーク断・応答消失時はサーバー側で正常保存完了している可能性があるため DELETE しない。
+      if (putDispatched && Boolean(options.signal?.aborted) && !isCloudTimeoutError(error)) {
         await this.tryDeleteOnUserCancel(fileUrl, authHeader)
       }
       throw error
@@ -161,14 +189,14 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     const fileUrl = `${baseUrl}${path}`
 
     const response = await fetchWithRetry(
-      () => fetch(fileUrl, {
+      timedSignal => fetch(fileUrl, {
         method: 'GET',
         headers: {
           Authorization: authHeader,
         },
-        signal: options.signal,
+        signal: timedSignal,
       }),
-      { signal: options.signal },
+      { signal: options.signal, timeoutMs: this.downloadIdleTimeoutMs },
     )
 
     if (!response.ok) {
@@ -176,7 +204,10 @@ export class WebDAVAdapter extends BaseCloudAdapter {
       throw new Error(`ダウンロードに失敗しました: ${response.status} ${errorText}`)
     }
 
-    return await responseToDownloadResult(response)
+    return await responseToDownloadResult(response, {
+      idleTimeoutMs: this.downloadIdleTimeoutMs,
+      signal: options.signal,
+    })
   }
 
   /**
@@ -192,21 +223,25 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     const baseUrl = endpoint.endsWith('/') ? endpoint : `${endpoint}/`
     const dirUrl = `${baseUrl}tasket-backups`
 
-    const response = await fetchWithRetry(() => fetch(dirUrl, {
-      method: 'PROPFIND',
-      headers: {
-        'Authorization': authHeader,
-        'Depth': '1',
-        'Content-Type': 'application/xml',
-      },
-      body: `<?xml version="1.0" encoding="utf-8" ?>
+    const response = await fetchWithRetry(
+      timedSignal => fetch(dirUrl, {
+        method: 'PROPFIND',
+        headers: {
+          'Authorization': authHeader,
+          'Depth': '1',
+          'Content-Type': 'application/xml',
+        },
+        body: `<?xml version="1.0" encoding="utf-8" ?>
 <D:propfind xmlns:D="DAV:">
   <D:prop>
     <D:getcontentlength/>
     <D:getlastmodified/>
   </D:prop>
 </D:propfind>`,
-    }))
+        signal: timedSignal,
+      }),
+      { timeoutMs: this.metadataTimeoutMs },
+    )
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -286,6 +321,7 @@ export class WebDAVAdapter extends BaseCloudAdapter {
    * 接続テスト
    */
   async testConnection(): Promise<boolean> {
+    const timed = createTimedAbortSignal(this.metadataTimeoutMs)
     try {
       const endpoint = this.config.endpoint
       if (!endpoint) {
@@ -300,6 +336,7 @@ export class WebDAVAdapter extends BaseCloudAdapter {
         headers: {
           Authorization: authHeader,
         },
+        signal: timed.signal,
       })
 
       return response.ok || response.status === 200
@@ -307,6 +344,9 @@ export class WebDAVAdapter extends BaseCloudAdapter {
     catch (error) {
       console.error('接続テストに失敗しました:', error)
       return false
+    }
+    finally {
+      timed.cleanup()
     }
   }
 }

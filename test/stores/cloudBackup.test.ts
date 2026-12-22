@@ -349,4 +349,43 @@ describe('クラウドバックアップと復元', () => {
   it('BackupCodecError が正しくエクスポート・検証に統合されている', () => {
     expect(new BackupCodecError('INVALID_FORMAT', '無効なファイル形式です').code).toBe('INVALID_FORMAT')
   })
+
+  it('同期 JSON.parse / 検証直後にキューへ積まれたキャンセル操作で DB 反映前に中断し既存データを変更しない', async () => {
+    const existing = createExpenseItem({ id: 'preserve-me', categoryId: 'expense-food' })
+    await addItem(existing)
+
+    const store = useCloudBackupStore()
+    vi.spyOn(store, 'getAdapter').mockReturnValue(mockAdapter(backupFixture({ id: 'should-not-apply' })))
+
+    // JSON.parse 実行中に UI キャンセル（マクロタスク）が積まれる状況を再現
+    const origParse = JSON.parse
+    vi.spyOn(JSON, 'parse').mockImplementationOnce((text) => {
+      const parsed = origParse(text)
+      setTimeout(() => {
+        store.cancelCurrentOperation()
+      }, 0)
+      return parsed
+    })
+
+    await expect(store.restore(configId, remotePath)).rejects.toThrow()
+    expect(await getAllItems()).toEqual([existing])
+    expect(store.isOperating).toBe(false)
+  })
+
+  it('クラウド通信タイムアウト時に CloudTimeoutError の i18n キーを失敗履歴に記録する', async () => {
+    const { CloudTimeoutError } = await import('~/utils/cloudAdapters/httpRetry')
+    const store = useCloudBackupStore()
+    const adapter = {
+      upload: vi.fn().mockRejectedValue(new CloudTimeoutError('30000ms')),
+      download: vi.fn(),
+      list: vi.fn(),
+      testConnection: vi.fn(),
+    } as unknown as BaseCloudAdapter
+    vi.spyOn(store, 'getAdapter').mockReturnValue(adapter)
+
+    await expect(store.backup(configId, 'manual')).rejects.toBeInstanceOf(CloudTimeoutError)
+    const histories = await getAllBackupHistory()
+    expect(histories[0]?.status).toBe('failed')
+    expect(histories[0]?.error).toBe('クラウドとの通信がタイムアウトしました')
+  })
 })
