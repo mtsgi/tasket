@@ -172,5 +172,18 @@ describe('useStatistics', () => {
       expect(result.income).toBe(5000)
       expect(result.expense).toBe(1000)
     })
+
+    it('日付のみTODOと完了済み日時なしTODOを集計し、未完了の日時なしTODOは除外する', async () => {
+      const { createDateOnlyTodo, createUnscheduledTodo } = await import('../helpers/factories')
+      const items = [
+        createUnscheduledTodo({ is_completed: false }),
+        createUnscheduledTodo({ is_completed: true, executed_at: new Date('2025-12-15T18:00:00') }),
+        createDateOnlyTodo({ scheduled_date: '2025-12-15', is_completed: false }),
+        createItem({ scheduled_at: new Date('2025-12-15T09:00:00'), is_completed: true }),
+      ]
+      const result = getItemCountByDate(items, '2025-12-15')
+      expect(result.total).toBe(3)
+      expect(result.completed).toBe(2)
+    })
   })
 })

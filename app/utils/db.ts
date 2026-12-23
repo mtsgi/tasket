@@ -4,9 +4,33 @@
  * idb ライブラリを使用してIndexedDBを操作します。
  */
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import type { Item, DayTitle, Routine, RoutineLog, Preset, AppSettings, HealthData, DailyActivity, ExpenseCategory } from '~/types/item'
+import type {
+  Item,
+  ItemEditPayload,
+  ItemUpdateChanges,
+  DayTitle,
+  Routine,
+  RoutineLog,
+  Preset,
+  PresetUpdateChanges,
+  AppSettings,
+  HealthData,
+  DailyActivity,
+  ExpenseCategory,
+  TodoScheduleIntent,
+} from '~/types/item'
 import type { CloudBackupConfig, BackupHistory } from '~/types/cloudBackup'
 import { defaultExpenseCategories, ExpenseCategoryError, sortCategories } from '~/utils/expenseCategories'
+import { getEndOfEffectiveDay, getStartOfEffectiveDay } from '~/utils/dateHelpers'
+import {
+  applyItemEditTransition,
+  assertTransitionReady,
+  compareItemsForDailyList,
+  ItemScheduleTransitionError,
+  planScheduleTransition,
+  validateItemSchedule,
+  validatePresetSchedule,
+} from '~/utils/itemSchedule'
 
 /**
  * データベーススキーマの型定義
@@ -26,10 +50,13 @@ interface TasketDB extends DBSchema {
     key: string
     value: Item
     indexes: {
-      'by-scheduled-at': Date // 予定日時でのインデックス
+      'by-scheduled-at': Date // 予定日時でのインデックス（datetime のみ sparse）
       'by-type': string // 種別でのインデックス
-      'by-is-completed': boolean // 完了状態でのインデックス
-      'by-is-important': boolean // 重要フラグでのインデックス
+      'by-is-completed': boolean // 完了状態でのインデックス（後方互換維持）
+      'by-is-important': boolean // 重要フラグでのインデックス（後方互換維持）
+      'by-schedule-mode': string // 予定状態でのインデックス（none / date / datetime）
+      'by-scheduled-date': string // 予定日付でのインデックス（date のみ sparse）
+      'by-executed-at': Date // 実行日時でのインデックス（非 null のみ sparse）
     }
   }
   dayTitles: {
@@ -91,7 +118,7 @@ interface TasketDB extends DBSchema {
 
 // データベース名とバージョン
 export const DB_NAME = 'tasket-db'
-export const DB_VERSION = 10
+export const DB_VERSION = 11
 
 // データベース接続のシングルトンインスタンス
 let dbPromise: Promise<IDBPDatabase<TasketDB>> | null = null
@@ -168,113 +195,194 @@ export function deleteDB(): Promise<void> {
   })
 }
 
+function toDateIfPresent(value: unknown): unknown {
+  if (value instanceof Date || typeof value === 'string' || typeof value === 'number') {
+    return new Date(value)
+  }
+  return value
+}
+
+/** v1〜v10 の旧アイテムレコードを v11（datetime）へ非破壊変換する（移行パス専用） */
+function migrateLegacyItemRecordToV11(raw: Record<string, unknown>): Item {
+  const migrated: Record<string, unknown> = {
+    ...raw,
+    schedule_mode: 'datetime',
+    scheduled_at: toDateIfPresent(raw.scheduled_at),
+    scheduled_date: null,
+    executed_at: raw.executed_at ? toDateIfPresent(raw.executed_at) : null,
+    created_at: toDateIfPresent(raw.created_at),
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    is_important: typeof raw.is_important === 'boolean' ? raw.is_important : false,
+    is_completed: typeof raw.is_completed === 'boolean' ? raw.is_completed : false,
+  }
+  return validateItemSchedule(migrated)
+}
+
+/** v3〜v10 の旧プリセットレコードを v11（datetime）へ非破壊変換する（移行パス専用） */
+function migrateLegacyPresetRecordToV11(raw: Record<string, unknown>): Preset {
+  const migrated: Record<string, unknown> = {
+    ...raw,
+    schedule_mode: 'datetime',
+    created_at: toDateIfPresent(raw.created_at),
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+  }
+  return validatePresetSchedule(migrated)
+}
+
 /**
  * データベース接続を取得
  * 初回呼び出し時にデータベースを初期化し、以降は同じ接続を再利用
  */
 export function getDB(): Promise<IDBPDatabase<TasketDB>> {
   if (!dbPromise) {
+    let upgradeError: unknown = null
     const promise: Promise<IDBPDatabase<TasketDB>> = openDB<TasketDB>(DB_NAME, DB_VERSION, {
-      upgrade(db, oldVersion, newVersion, transaction) {
-        // バージョン1からのアップグレード
-        if (oldVersion < 1) {
-          // itemsオブジェクトストアを作成
-          const itemsStore = db.createObjectStore('items', { keyPath: 'id' })
-          itemsStore.createIndex('by-scheduled-at', 'scheduled_at')
-          itemsStore.createIndex('by-type', 'type')
-          itemsStore.createIndex('by-is-completed', 'is_completed')
-        }
+      async upgrade(db, oldVersion, _newVersion, transaction) {
+        try {
+          // ============================================
+          // Phase 1: 全バージョンの DDL（ストア・インデックス作成）を await より前に同期実行
+          // ============================================
+          if (oldVersion < 1) {
+            const itemsStore = db.createObjectStore('items', { keyPath: 'id' })
+            itemsStore.createIndex('by-scheduled-at', 'scheduled_at')
+            itemsStore.createIndex('by-type', 'type')
+            itemsStore.createIndex('by-is-completed', 'is_completed')
+          }
 
-        // バージョン2の新機能: 日タイトル、日課、日課ログ
-        if (oldVersion < 2) {
-          // dayTitlesオブジェクトストアを作成
-          const dayTitlesStore = db.createObjectStore('dayTitles', { keyPath: 'id' })
-          dayTitlesStore.createIndex('by-date', 'date')
+          if (oldVersion < 2) {
+            const dayTitlesStore = db.createObjectStore('dayTitles', { keyPath: 'id' })
+            dayTitlesStore.createIndex('by-date', 'date')
 
-          // routinesオブジェクトストアを作成
-          const routinesStore = db.createObjectStore('routines', { keyPath: 'id' })
-          routinesStore.createIndex('by-yearMonth', 'yearMonth')
+            const routinesStore = db.createObjectStore('routines', { keyPath: 'id' })
+            routinesStore.createIndex('by-yearMonth', 'yearMonth')
 
-          // routineLogsオブジェクトストアを作成
-          const routineLogsStore = db.createObjectStore('routineLogs', { keyPath: 'id' })
-          routineLogsStore.createIndex('by-routineId', 'routineId')
-          routineLogsStore.createIndex('by-date', 'date')
-        }
+            const routineLogsStore = db.createObjectStore('routineLogs', { keyPath: 'id' })
+            routineLogsStore.createIndex('by-routineId', 'routineId')
+            routineLogsStore.createIndex('by-date', 'date')
+          }
 
-        // バージョン3の新機能: プリセット
-        if (oldVersion < 3) {
-          // presetsオブジェクトストアを作成
-          const presetsStore = db.createObjectStore('presets', { keyPath: 'id' })
-          presetsStore.createIndex('by-type', 'type')
-        }
+          if (oldVersion < 3) {
+            const presetsStore = db.createObjectStore('presets', { keyPath: 'id' })
+            presetsStore.createIndex('by-type', 'type')
+          }
 
-        // バージョン4の新機能: 日課ログのステータス三値化
-        if (oldVersion < 4) {
-          // 既存の日課ログを新しい形式に移行（バージョン2以降に日課ログが存在）
-          if (oldVersion >= 2) {
+          if (oldVersion < 5) {
+            db.createObjectStore('appSettings', { keyPath: 'id' })
+          }
+
+          if (oldVersion < 6) {
+            const healthDataStore = db.createObjectStore('healthData', { keyPath: 'id' })
+            healthDataStore.createIndex('by-date', 'date')
+          }
+
+          if (oldVersion < 7) {
+            const cloudBackupConfigsStore = db.createObjectStore('cloudBackupConfigs', { keyPath: 'id' })
+            cloudBackupConfigsStore.createIndex('by-provider', 'provider')
+
+            const backupHistoryStore = db.createObjectStore('backupHistory', { keyPath: 'id' })
+            backupHistoryStore.createIndex('by-configId', 'configId')
+            backupHistoryStore.createIndex('by-status', 'status')
+          }
+
+          if (oldVersion < 8) {
+            const itemsStore = transaction.objectStore('items')
+            if (!itemsStore.indexNames.contains('by-is-important')) {
+              itemsStore.createIndex('by-is-important', 'is_important')
+            }
+          }
+
+          if (oldVersion < 9) {
+            db.createObjectStore('dailyActivities', { keyPath: 'date' })
+          }
+
+          if (oldVersion < 10) {
+            db.createObjectStore('expenseCategories', { keyPath: 'id' })
+          }
+
+          if (oldVersion < 11) {
+            const itemsStore = transaction.objectStore('items')
+            if (!itemsStore.indexNames.contains('by-schedule-mode')) {
+              itemsStore.createIndex('by-schedule-mode', 'schedule_mode')
+            }
+            if (!itemsStore.indexNames.contains('by-scheduled-date')) {
+              itemsStore.createIndex('by-scheduled-date', 'scheduled_date')
+            }
+            if (!itemsStore.indexNames.contains('by-executed-at')) {
+              itemsStore.createIndex('by-executed-at', 'executed_at')
+            }
+          }
+
+          // ============================================
+          // Phase 2: 全バージョンの DML（データ移行）を単一 versionchange TX 内で順次 await 実行
+          // ============================================
+
+          // バージョン4: 日課ログのステータス三値化（v2/v3 からの移行）
+          if (oldVersion >= 2 && oldVersion < 4) {
             const routineLogsStore = transaction.objectStore('routineLogs')
-            const request = routineLogsStore.getAll()
+            let logCursor = await routineLogsStore.openCursor()
+            while (logCursor) {
+              const log = logCursor.value as Partial<RoutineLog> & { is_completed?: boolean }
+              if ('is_completed' in log && !('status' in log)) {
+                await logCursor.update({
+                  ...(log as RoutineLog),
+                  status: log.is_completed ? ('achieved' as const) : ('not_achieved' as const),
+                })
+              }
+              logCursor = await logCursor.continue()
+            }
+          }
 
-            // @ts-expect-error トランザクション内でのgetAll()はIDBRequestを返す
-            request.onsuccess = () => {
-              // @ts-expect-error トランザクション内でのgetAll()はIDBRequestを返す
-              const logs = request.result as RoutineLog[]
-              logs.forEach((log) => {
-                // is_completedからstatusに変換
-                if ('is_completed' in log && !('status' in log)) {
-                  const migratedLog = {
-                    // @ts-expect-error 旧データ形式との互換性のため無視
-                    ...log,
-                    // @ts-expect-error 旧データ形式との互換性のため無視
-                    status: log.is_completed ? ('achieved' as const) : ('not_achieved' as const),
-                  }
-                  // 後方互換性のためis_completedは保持
-                  routineLogsStore.put(migratedLog)
-                }
-              })
+          // バージョン10: デフォルト支出カテゴリの初期投入（同一ターンで一括投入し TX 失活を防ぐ）
+          if (oldVersion < 10) {
+            const categoriesStore = transaction.objectStore('expenseCategories')
+            await Promise.all(defaultExpenseCategories.map(category => categoriesStore.add(category)))
+          }
+
+          // バージョン11: items の 3 状態非破壊移行（カーソル 1 件ずつ・シャローマージで省メモリ維持）
+          if (oldVersion >= 1 && oldVersion < 11) {
+            const itemsStore = transaction.objectStore('items')
+            let itemCursor = await itemsStore.openCursor()
+            while (itemCursor) {
+              const raw = itemCursor.value as unknown as Record<string, unknown>
+              if (raw.schedule_mode === undefined) {
+                const migrated = migrateLegacyItemRecordToV11(raw)
+                await itemCursor.update(migrated)
+              }
+              else {
+                normalizeItem(itemCursor.value)
+              }
+              itemCursor = await itemCursor.continue()
+            }
+          }
+
+          // バージョン11: presets の 3 状態非破壊移行
+          if (oldVersion >= 3 && oldVersion < 11) {
+            const presetsStore = transaction.objectStore('presets')
+            let presetCursor = await presetsStore.openCursor()
+            while (presetCursor) {
+              const raw = presetCursor.value as unknown as Record<string, unknown>
+              if (raw.schedule_mode === undefined) {
+                const migrated = migrateLegacyPresetRecordToV11(raw)
+                await presetCursor.update(migrated)
+              }
+              else {
+                normalizePreset(presetCursor.value)
+              }
+              presetCursor = await presetCursor.continue()
             }
           }
         }
-
-        // バージョン5の新機能: アプリ設定（チュートリアル状態など）
-        if (oldVersion < 5) {
-          // appSettingsオブジェクトストアを作成
-          db.createObjectStore('appSettings', { keyPath: 'id' })
-        }
-
-        // バージョン6の新機能: 健康データ
-        if (oldVersion < 6) {
-          // healthDataオブジェクトストアを作成
-          const healthDataStore = db.createObjectStore('healthData', { keyPath: 'id' })
-          healthDataStore.createIndex('by-date', 'date')
-        }
-
-        // バージョン7の新機能: クラウドバックアップ
-        if (oldVersion < 7) {
-          // cloudBackupConfigsオブジェクトストアを作成
-          const cloudBackupConfigsStore = db.createObjectStore('cloudBackupConfigs', { keyPath: 'id' })
-          cloudBackupConfigsStore.createIndex('by-provider', 'provider')
-
-          // backupHistoryオブジェクトストアを作成
-          const backupHistoryStore = db.createObjectStore('backupHistory', { keyPath: 'id' })
-          backupHistoryStore.createIndex('by-configId', 'configId')
-          backupHistoryStore.createIndex('by-status', 'status')
-        }
-
-        // バージョン8の新機能: 重要フラグ
-        if (oldVersion < 8) {
-          // itemsストアに重要フラグのインデックスを追加
-          const itemsStore = transaction.objectStore('items')
-          itemsStore.createIndex('by-is-important', 'is_important')
-        }
-        if (oldVersion < 9) {
-          db.createObjectStore('dailyActivities', { keyPath: 'date' })
-        }
-        if (oldVersion < 10) {
-          const categories = db.createObjectStore('expenseCategories', { keyPath: 'id' })
-          for (const category of defaultExpenseCategories) {
-            // 書き込みエラー時は IndexedDB がアップグレード全体を中止する。
-            void categories.add(category).catch(() => {})
+        catch (error) {
+          // idb は upgrade コールバックの返却 Promise を捕捉しないため、
+          // 元の例外を退避し明示的に versionchange トランザクションを abort して
+          // openDB() 本体の拒否と完全ロールバックを保証する（未処理拒否を出さない）
+          upgradeError = error
+          transaction.done.catch(() => {})
+          try {
+            transaction.abort()
+          }
+          catch {
+            // 既に abort 済みの場合
           }
         }
       },
@@ -303,7 +411,7 @@ export function getDB(): Promise<IDBPDatabase<TasketDB>> {
     }).catch((error) => {
       setDBUpgradeBlocked(false)
       resetConnectionCache(promise)
-      throw error
+      throw upgradeError ?? error
     })
     dbPromise = promise
   }
@@ -362,15 +470,23 @@ export async function getItemsCount(): Promise<number> {
   return db.count('items')
 }
 
+/**
+ * IndexedDB から取得した v11 アイテムの日付型を復元し、厳格に整合性を検証する。
+ * 不正な schedule_mode や矛盾フィールドを黙って補完・修復しない。
+ */
 export function normalizeItem(item: Item): Item {
-  return {
-    ...item,
-    scheduled_at: new Date(item.scheduled_at),
-    executed_at: item.executed_at ? new Date(item.executed_at) : null,
-    created_at: new Date(item.created_at),
-    notes: item.notes || '',
-    is_important: item.is_important ?? false,
+  const record = item as unknown as Record<string, unknown>
+  const restored: Record<string, unknown> = {
+    ...record,
+    scheduled_at: record.scheduled_at === null ? null : toDateIfPresent(record.scheduled_at),
+    scheduled_date: record.scheduled_date,
+    executed_at: record.executed_at === null ? null : toDateIfPresent(record.executed_at),
+    created_at: toDateIfPresent(record.created_at),
+    notes: typeof record.notes === 'string' ? record.notes : '',
+    is_important: typeof record.is_important === 'boolean' ? record.is_important : false,
+    is_completed: typeof record.is_completed === 'boolean' ? record.is_completed : false,
   }
+  return validateItemSchedule(restored)
 }
 
 /**
@@ -385,14 +501,41 @@ export async function getItemById(id: string): Promise<Item | undefined> {
 }
 
 /**
- * アイテムを追加
+ * アイテムを追加（カテゴリ参照および 3 状態整合性を同一トランザクション内で検証）
  * @param item - 追加するアイテム
  */
 export async function addItem(item: Item): Promise<void> {
   const db = await getDB()
   const tx = db.transaction(['items', 'expenseCategories'], 'readwrite')
   await commitTransaction(tx, async () => {
-    await tx.objectStore('items').add(await validateCategoryReference({ ...item }, id => tx.objectStore('expenseCategories').get(id)))
+    const validated = normalizeItem({ ...item })
+    await tx.objectStore('items').add(
+      await validateCategoryReference(validated, id => tx.objectStore('expenseCategories').get(id)),
+    )
+  })
+}
+
+/**
+ * 単一 readwrite トランザクション内で最新レコードを読み取り、状態遷移・整合性検証・保存を原子的に実行する
+ */
+async function mutateItemInTransaction(
+  id: string,
+  mutator: (latest: Item) => Item,
+): Promise<Item | undefined> {
+  const db = await getDB()
+  const tx = db.transaction(['items', 'expenseCategories'], 'readwrite')
+  return commitTransaction(tx, async () => {
+    const store = tx.objectStore('items')
+    const current = await store.get(id)
+    if (!current) return undefined
+    const latest = normalizeItem(current)
+    const nextItem = validateItemSchedule(mutator(latest))
+    const checked = await validateCategoryReference(
+      { ...nextItem } as Item,
+      key => tx.objectStore('expenseCategories').get(key),
+    )
+    await store.put(checked)
+    return normalizeItem(checked)
   })
 }
 
@@ -401,17 +544,85 @@ export async function addItem(item: Item): Promise<void> {
  * @param id - 更新するアイテムのID
  * @param changes - 更新するフィールド
  */
-export async function updateItem(id: string, changes: Partial<Omit<Item, 'id' | 'created_at'>>): Promise<Item | undefined> {
-  const db = await getDB()
-  const tx = db.transaction(['items', 'expenseCategories'], 'readwrite')
-  return commitTransaction(tx, async () => {
-    const store = tx.objectStore('items')
-    const current = await store.get(id)
-    if (!current) return undefined
-    const updated = await validateCategoryReference({ ...current, ...changes }, key => tx.objectStore('expenseCategories').get(key))
-    await store.put(updated)
-    return normalizeItem(updated)
+export async function updateItem(id: string, changes: ItemUpdateChanges): Promise<Item | undefined> {
+  return mutateItemInTransaction(id, latest => validateItemSchedule({
+    ...latest,
+    ...changes,
+  }))
+}
+
+/**
+ * 完了状態を単一トランザクション内で最新レコードに基づいて切り替える
+ * - none: 完了時は now を executed_at に記録、取り消し時は executed_at を null に戻す
+ * - date / datetime: 既存の executed_at は変更せず is_completed のみ切り替える
+ */
+export async function toggleItemCompleteInDB(id: string, now: Date = new Date()): Promise<Item | undefined> {
+  return mutateItemInTransaction(id, (latest) => {
+    const nextCompleted = !latest.is_completed
+    if (latest.schedule_mode === 'none') {
+      return {
+        ...latest,
+        is_completed: nextCompleted,
+        executed_at: nextCompleted ? new Date(now.getTime()) : null,
+      }
+    }
+    return {
+      ...latest,
+      is_completed: nextCompleted,
+    }
   })
+}
+
+/**
+ * 重要フラグを単一トランザクション内で最新レコードに基づいて切り替える
+ */
+export async function toggleItemImportantInDB(id: string): Promise<Item | undefined> {
+  return mutateItemInTransaction(id, latest => ({
+    ...latest,
+    is_important: !latest.is_important,
+  }))
+}
+
+/**
+ * TODO カード簡易メニュー等からの予定変更を、最新レコードに対して共通ルールで原子的に実行する
+ */
+export async function transitionTodoScheduleInDB(
+  id: string,
+  intent: TodoScheduleIntent,
+  now: Date = new Date(),
+): Promise<Item> {
+  const result = await mutateItemInTransaction(id, (latest) => {
+    const plan = planScheduleTransition(latest, intent, now)
+    return assertTransitionReady(plan)
+  })
+  if (!result) {
+    throw new ItemScheduleTransitionError({
+      code: 'ITEM_NOT_FOUND',
+      i18nKey: '対象のアイテムが見つかりません',
+    })
+  }
+  return result
+}
+
+/**
+ * 編集モーダルからの保存を、最新レコードの is_completed 等を保護しつつ共通ルールで原子的に実行する
+ */
+export async function updateItemWithEditInDB(
+  id: string,
+  payload: ItemEditPayload,
+  now: Date = new Date(),
+): Promise<Item> {
+  const result = await mutateItemInTransaction(id, (latest) => {
+    const plan = applyItemEditTransition(latest, payload, now)
+    return assertTransitionReady(plan)
+  })
+  if (!result) {
+    throw new ItemScheduleTransitionError({
+      code: 'ITEM_NOT_FOUND',
+      i18nKey: '対象のアイテムが見つかりません',
+    })
+  }
+  return result
 }
 
 /**
@@ -424,17 +635,85 @@ export async function deleteItem(id: string): Promise<void> {
 }
 
 /**
- * 日付範囲でアイテムを取得
- * @param startDate - 開始日
- * @param endDate - 終了日
+ * 日付範囲で日時指定アイテムを取得（by-scheduled-at インデックスを使用）
+ * @param startDate - 開始日時（含む）
+ * @param endDate - 終了日時（含まない）
  * @returns 範囲内のアイテムリスト
  */
 export async function getItemsByDateRange(startDate: Date, endDate: Date): Promise<Item[]> {
-  const items = await getAllItems()
-  return items.filter((item) => {
-    const scheduledAt = new Date(item.scheduled_at)
-    return scheduledAt >= startDate && scheduledAt < endDate
-  })
+  const db = await getDB()
+  const range = IDBKeyRange.bound(startDate, endDate, false, true)
+  const items = await db.getAllFromIndex('items', 'by-scheduled-at', range)
+  return items.map(normalizeItem)
+}
+
+/**
+ * 日時なし TODO 一覧を by-schedule-mode インデックスから取得する
+ */
+export async function getUnscheduledTodosFromDB(): Promise<Item[]> {
+  const db = await getDB()
+  const items = await db.getAllFromIndex('items', 'by-schedule-mode', 'none')
+  return items.map(normalizeItem)
+}
+
+/**
+ * 日時なしの未完了 TODO 件数を省メモリに取得する（カーソルで 1 件ずつ判定）
+ */
+export async function getUnscheduledPendingTodoCountFromDB(): Promise<number> {
+  const db = await getDB()
+  const tx = db.transaction('items', 'readonly')
+  let count = 0
+  let cursor = await tx.store.index('by-schedule-mode').openCursor('none')
+  while (cursor) {
+    const item = cursor.value
+    if (item.type === 'todo' && !item.is_completed) {
+      count += 1
+    }
+    cursor = await cursor.continue()
+  }
+  await tx.done
+  return count
+}
+
+/**
+ * 指定された実効日付に属する全アイテムを 3 インデックス併用で取得する
+ * （日時指定: by-scheduled-at、日付のみ: by-scheduled-date、日時なし完了済み: by-executed-at）
+ */
+export async function getItemsByEffectiveDateFromDB(
+  dateString: string,
+  dateChangeLine: number,
+): Promise<Item[]> {
+  const db = await getDB()
+  const startOfDay = getStartOfEffectiveDay(dateString, dateChangeLine)
+  const endOfDay = getEndOfEffectiveDay(dateString, dateChangeLine)
+  const dateTimeRange = IDBKeyRange.bound(startOfDay, endOfDay)
+
+  const tx = db.transaction('items', 'readonly')
+  const store = tx.store
+  const [dateTimeRows, dateOnlyRows, executedRows] = await Promise.all([
+    store.index('by-scheduled-at').getAll(dateTimeRange),
+    store.index('by-scheduled-date').getAll(dateString),
+    store.index('by-executed-at').getAll(dateTimeRange),
+    tx.done,
+  ])
+
+  const byId = new Map<string, Item>()
+  for (const row of dateOnlyRows) {
+    const item = normalizeItem(row)
+    if (item.schedule_mode === 'date') byId.set(item.id, item)
+  }
+  for (const row of dateTimeRows) {
+    const item = normalizeItem(row)
+    if (item.schedule_mode === 'datetime') byId.set(item.id, item)
+  }
+  for (const row of executedRows) {
+    const item = normalizeItem(row)
+    if (item.schedule_mode === 'none' && item.is_completed) {
+      byId.set(item.id, item)
+    }
+  }
+
+  return Array.from(byId.values()).sort(compareItemsForDailyList)
 }
 
 // ============================================
@@ -634,6 +913,20 @@ export async function getRoutineLogsByDateRange(startDate: string, endDate: stri
 // ============================================
 
 /**
+ * IndexedDB から取得した v11 プリセットの日付型を復元し、厳格に整合性を検証する。
+ * 不正な schedule_mode や矛盾する time を黙って補完・修復しない。
+ */
+export function normalizePreset(preset: Preset): Preset {
+  const record = preset as unknown as Record<string, unknown>
+  const restored: Record<string, unknown> = {
+    ...record,
+    created_at: toDateIfPresent(record.created_at),
+    notes: typeof record.notes === 'string' ? record.notes : '',
+  }
+  return validatePresetSchedule(restored)
+}
+
+/**
  * すべてのプリセットを取得
  * @returns すべてのプリセットリスト（作成日時の新しい順）
  */
@@ -641,10 +934,7 @@ export async function getAllPresets(): Promise<Preset[]> {
   const db = await getDB()
   const presets = await db.getAll('presets')
   return presets
-    .map(preset => ({
-      ...preset,
-      created_at: new Date(preset.created_at),
-    }))
+    .map(normalizePreset)
     .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
 }
 
@@ -656,13 +946,7 @@ export async function getAllPresets(): Promise<Preset[]> {
 export async function getPresetById(id: string): Promise<Preset | undefined> {
   const db = await getDB()
   const preset = await db.get('presets', id)
-  if (preset) {
-    return {
-      ...preset,
-      created_at: new Date(preset.created_at),
-    }
-  }
-  return undefined
+  return preset ? normalizePreset(preset) : undefined
 }
 
 /**
@@ -673,7 +957,10 @@ export async function addPreset(preset: Preset): Promise<void> {
   const db = await getDB()
   const tx = db.transaction(['presets', 'expenseCategories'], 'readwrite')
   await commitTransaction(tx, async () => {
-    await tx.objectStore('presets').add(await validateCategoryReference({ ...preset }, id => tx.objectStore('expenseCategories').get(id)))
+    const validated = normalizePreset({ ...preset })
+    await tx.objectStore('presets').add(
+      await validateCategoryReference(validated, id => tx.objectStore('expenseCategories').get(id)),
+    )
   })
 }
 
@@ -682,16 +969,21 @@ export async function addPreset(preset: Preset): Promise<void> {
  * @param id - 更新するプリセットのID
  * @param changes - 更新するフィールド
  */
-export async function updatePreset(id: string, changes: Partial<Omit<Preset, 'id' | 'created_at'>>): Promise<Preset | undefined> {
+export async function updatePreset(id: string, changes: PresetUpdateChanges): Promise<Preset | undefined> {
   const db = await getDB()
   const tx = db.transaction(['presets', 'expenseCategories'], 'readwrite')
   return commitTransaction(tx, async () => {
     const store = tx.objectStore('presets')
     const current = await store.get(id)
     if (!current) return undefined
-    const updated = await validateCategoryReference({ ...current, ...changes }, key => tx.objectStore('expenseCategories').get(key))
+    const latest = normalizePreset(current)
+    const merged = validatePresetSchedule({ ...latest, ...changes })
+    const updated = await validateCategoryReference(
+      { ...merged } as Preset,
+      key => tx.objectStore('expenseCategories').get(key),
+    )
     await store.put(updated)
-    return { ...updated, created_at: new Date(updated.created_at) }
+    return normalizePreset(updated)
   })
 }
 

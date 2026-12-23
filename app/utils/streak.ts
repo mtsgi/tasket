@@ -1,6 +1,6 @@
 import dayjs from 'dayjs'
 import type { DailyActivity, HealthData, Item, RoutineLog } from '~/types/item'
-import { getEffectiveDateForTime } from '~/utils/dateHelpers'
+import { getItemAggregationDate } from '~/utils/itemSchedule'
 import { calculateTotalSleepHours } from '~/utils/sleepSessions'
 
 export const STREAK_MILESTONES = [7, 14, 30, 100, 180, 365] as const
@@ -365,7 +365,8 @@ export function collectRecordDates(health: HealthData[], logs: RoutineLog[], ite
     meal: [] as string[],
   }
   for (const item of items) {
-    const date = getEffectiveDateForTime(item.scheduled_at, dateChangeLine)
+    const date = getItemAggregationDate(item, dateChangeLine)
+    if (!date) continue
     if (item.type === 'todo') dates.todo.push(date)
     if (item.type === 'expense' || item.type === 'income') dates.expense.push(date)
     if (item.mealLog && Object.values(item.mealLog).some(hasValue)) dates.meal.push(date)

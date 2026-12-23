@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid'
-import type { BackupData, SerializedItem } from '~/types/cloudBackup'
+import type { BackupData, SerializedItem, SerializedPreset } from '~/types/cloudBackup'
 import type { AppSettings, DailyActivity, DayTitle, ExpenseCategory, HealthData, Item, Preset, Routine, RoutineLog } from '~/types/item'
 import {
   BackupCodecError,
@@ -8,24 +8,55 @@ import {
   utf8ByteLength,
   type BackupProgress,
 } from '~/utils/backupCodec'
-import { commitTransaction, getDB, normalizeItem } from '~/utils/db'
+import { commitTransaction, getDB, normalizeItem, normalizePreset } from '~/utils/db'
 import { assignCategory } from '~/utils/expenseCategoryDb'
 import { categoryChartType, defaultExpenseCategories, expenseCategoryIcons, ExpenseCategoryError, sameCategoryDefinition, sortCategories } from '~/utils/expenseCategories'
+import { validateItemSchedule, validatePresetSchedule } from '~/utils/itemSchedule'
 import { calculateTotalSleepHours, normalizeSleepSessionsForDate } from '~/utils/sleepSessions'
 import { parseDailyActivities } from '~/utils/streak'
 
-const VERSION = 10
+const VERSION = 11
 const backupStores = ['items', 'presets', 'expenseCategories', 'routines', 'routineLogs', 'dayTitles', 'appSettings', 'healthData', 'dailyActivities'] as const
 const settingsId = 'app-settings'
 const DEFAULT_SNAPSHOT_CHUNK_BYTES = 4 * 1024 * 1024
 
 function serializeItem(raw: Item): SerializedItem {
   const item = normalizeItem(raw)
+  if (item.schedule_mode === 'datetime') {
+    return {
+      ...item,
+      schedule_mode: 'datetime',
+      scheduled_at: item.scheduled_at.toISOString(),
+      scheduled_date: null,
+      executed_at: item.executed_at?.toISOString() ?? null,
+      created_at: item.created_at.toISOString(),
+    }
+  }
+  if (item.schedule_mode === 'date') {
+    return {
+      ...item,
+      schedule_mode: 'date',
+      scheduled_at: null,
+      scheduled_date: item.scheduled_date,
+      executed_at: item.executed_at?.toISOString() ?? null,
+      created_at: item.created_at.toISOString(),
+    }
+  }
   return {
     ...item,
-    scheduled_at: item.scheduled_at.toISOString(),
+    schedule_mode: 'none',
+    scheduled_at: null,
+    scheduled_date: null,
     executed_at: item.executed_at?.toISOString() ?? null,
     created_at: item.created_at.toISOString(),
+  }
+}
+
+function serializePreset(raw: Preset): SerializedPreset {
+  const preset = normalizePreset(raw)
+  return {
+    ...preset,
+    created_at: preset.created_at.toISOString(),
   }
 }
 
@@ -49,7 +80,7 @@ export async function createBackupData(): Promise<BackupData> {
     version: VERSION,
     exportedAt: new Date().toISOString(),
     items: items.map(serializeItem),
-    presets: presets.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
+    presets: presets.map(serializePreset),
     expenseCategories: sortCategories(categories),
     routines: routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
     routineLogs: routineLogs.map(row => ({ ...row, completed_at: row.completed_at ? isoDate(row.completed_at) : null })),
@@ -178,7 +209,7 @@ export async function createBackupSnapshotBlobParts(options: {
 
     // 同一トランザクションで取得済みの残り8ストアと区切り文字・閉じ括弧を厳密にUTF-8計測しながら結合
     const metadataTail
-      = `],"presets":${JSON.stringify(presets.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
+      = `],"presets":${JSON.stringify(presets.map(serializePreset))}`
         + `,"expenseCategories":${JSON.stringify(sortCategories(categories))}`
         + `,"routines":${JSON.stringify(routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
         + `,"routineLogs":${JSON.stringify(routineLogs.map(row => ({ ...row, completed_at: row.completed_at ? isoDate(row.completed_at) : null })))}`
@@ -222,10 +253,90 @@ function invalidBackup(key = '無効なファイル形式です'): never {
   throw new ExpenseCategoryError(key)
 }
 
-function decodeDate(value: string) {
+function decodeDate(value: unknown): Date {
   if (typeof value !== 'string') return invalidBackup()
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? invalidBackup() : date
+}
+
+function decodeOptionalDate(value: unknown): Date | null {
+  if (value === null || value === undefined) return null
+  return decodeDate(value)
+}
+
+function decodeBackupItem(row: SerializedItem, version: number, hasCategories: boolean): Item {
+  const isV11OrLater = version >= 11
+  const createdAt = decodeDate(row.created_at)
+  const executedAt = isV11OrLater
+    ? (row.executed_at === null ? null : decodeDate(row.executed_at))
+    : decodeOptionalDate(row.executed_at)
+
+  let scheduleFields: Record<string, unknown>
+  if (!isV11OrLater) {
+    // v1〜v10 互換変換パス（明示的に旧形式を datetime へ変換）
+    scheduleFields = {
+      schedule_mode: 'datetime',
+      scheduled_at: decodeDate(row.scheduled_at),
+      scheduled_date: null,
+    }
+  }
+  else {
+    // v11 以降は schedule_mode 必須・欠損や矛盾を黙って補完しない
+    const mode = row.schedule_mode
+    if (mode === 'datetime') {
+      scheduleFields = {
+        schedule_mode: 'datetime',
+        scheduled_at: decodeDate(row.scheduled_at),
+        scheduled_date: row.scheduled_date,
+      }
+    }
+    else if (mode === 'date') {
+      scheduleFields = {
+        schedule_mode: 'date',
+        scheduled_at: row.scheduled_at,
+        scheduled_date: row.scheduled_date,
+      }
+    }
+    else if (mode === 'none') {
+      scheduleFields = {
+        schedule_mode: 'none',
+        scheduled_at: row.scheduled_at,
+        scheduled_date: row.scheduled_date,
+      }
+    }
+    else {
+      scheduleFields = {
+        schedule_mode: mode,
+        scheduled_at: row.scheduled_at,
+        scheduled_date: row.scheduled_date,
+      }
+    }
+  }
+
+  const candidate = assignCategory({
+    ...row,
+    ...scheduleFields,
+    is_completed: row.is_completed ?? false,
+    is_important: row.is_important ?? false,
+    notes: row.notes || '',
+    executed_at: executedAt,
+    created_at: createdAt,
+  }, hasCategories ? row.categoryId : undefined)
+
+  return validateItemSchedule(candidate)
+}
+
+function decodeBackupPreset(row: SerializedPreset, version: number): Preset {
+  const isV11OrLater = version >= 11
+  const candidate = assignCategory({
+    ...row,
+    schedule_mode: isV11OrLater ? row.schedule_mode : 'datetime',
+    time: row.time,
+    notes: row.notes || '',
+    created_at: decodeDate(row.created_at),
+  }, row.categoryId)
+
+  return validatePresetSchedule(candidate)
 }
 
 function requireUniqueIds<T extends { id: string }>(records: T[]) {
@@ -248,7 +359,7 @@ export interface PreparedBackup {
   activities: DailyActivity[]
 }
 
-/** 日付・旧形式を変換し、書き込み前にすべてのカテゴリ参照を検証する。 */
+/** 日付・旧形式を変換し、書き込み前にすべてのカテゴリ参照・予定状態整合性を検証する。 */
 export function prepareBackupData(input: unknown): PreparedBackup {
   const data = input as BackupData | null
   if (!data || !Number.isInteger(data.version) || data.version < 1 || data.version > VERSION || !Array.isArray(data.items)) {
@@ -296,16 +407,8 @@ export function prepareBackupData(input: unknown): PreparedBackup {
   }
 
   return {
-    items: data.items.map(row => assignCategory({
-      ...row,
-      is_completed: row.is_completed ?? false,
-      is_important: row.is_important ?? false,
-      notes: row.notes || '',
-      scheduled_at: decodeDate(row.scheduled_at),
-      executed_at: row.executed_at ? decodeDate(row.executed_at) : null,
-      created_at: decodeDate(row.created_at),
-    }, hasCategories ? row.categoryId : undefined)),
-    presets: (hasCategories ? data.presets! : []).map(row => assignCategory({ ...row, created_at: decodeDate(row.created_at) }, row.categoryId)),
+    items: data.items.map(row => decodeBackupItem(row, data.version, hasCategories)),
+    presets: (hasCategories ? data.presets! : []).map(row => decodeBackupPreset(row, data.version)),
     categories: categories && sortCategories(categories),
     routines: (data.routines ?? []).map(row => ({ ...row, created_at: decodeDate(row.created_at) })),
     routineLogs: (data.routineLogs ?? []).map(row => ({

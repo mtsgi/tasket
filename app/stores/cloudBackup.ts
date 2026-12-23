@@ -38,6 +38,7 @@ import { WebDAVAdapter } from '~/utils/cloudAdapters/WebDAVAdapter'
 import { DropboxAdapter } from '~/utils/cloudAdapters/DropboxAdapter'
 import { AzureBlobAdapter } from '~/utils/cloudAdapters/AzureBlobAdapter'
 import { isCloudTimeoutError } from '~/utils/cloudAdapters/httpRetry'
+import { ItemScheduleError } from '~/utils/itemSchedule'
 import type { BaseCloudAdapter } from '~/utils/cloudAdapters/BaseCloudAdapter'
 
 interface CloudBackupRuntime {
@@ -449,7 +450,7 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
               ? '処理がキャンセルされました'
               : isCloudTimeoutError(error)
                 ? error.i18nKey
-                : error instanceof BackupCodecError
+                : error instanceof BackupCodecError || error instanceof ItemScheduleError
                   ? error.i18nKey
                   : error instanceof Error ? error.message : 'バックアップに失敗しました'
             await updateBackupHistory(history)

@@ -4,8 +4,9 @@
  * プリセットの一覧表示、追加、編集、削除を提供
  */
 import { usePresetsStore } from '~/stores/presets'
-import type { Preset } from '~/types/item'
+import type { Preset, ScheduleMode } from '~/types/item'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
+import { ItemScheduleError } from '~/utils/itemSchedule'
 import PresetFormModal from './PresetFormModal.vue'
 
 const presetsStore = usePresetsStore()
@@ -49,7 +50,8 @@ function closePresetModal() {
  */
 async function handleSavePreset(data: {
   title: string
-  time: string
+  schedule_mode: ScheduleMode
+  time: string | null
   type: 'todo' | 'expense' | 'income'
   amount: number
   notes: string
@@ -62,13 +64,26 @@ async function handleSavePreset(data: {
     }
     else {
       // 新規作成モード
-      await presetsStore.createPreset(data)
+      if (data.schedule_mode === 'datetime') {
+        await presetsStore.createPreset({
+          ...data,
+          schedule_mode: 'datetime',
+          time: data.time ?? '12:00',
+        })
+      }
+      else {
+        await presetsStore.createPreset({
+          ...data,
+          schedule_mode: data.schedule_mode,
+          time: null,
+        })
+      }
     }
     closePresetModal()
   }
   catch (error) {
     console.error('プリセットの保存に失敗しました:', error)
-    alert(t(error instanceof ExpenseCategoryError ? error.i18nKey : 'プリセットの保存に失敗しました'))
+    alert(t(error instanceof ExpenseCategoryError || error instanceof ItemScheduleError ? error.i18nKey : 'プリセットの保存に失敗しました'))
   }
 }
 
@@ -111,6 +126,18 @@ function getTypeIcon(type: string): string {
   }
   return icons[type] || 'mdi:help-circle-outline'
 }
+
+function getScheduleIcon(preset: Preset): string {
+  if (preset.schedule_mode === 'none') return 'mdi:calendar-remove-outline'
+  if (preset.schedule_mode === 'date') return 'mdi:calendar-blank-outline'
+  return 'mdi:clock-outline'
+}
+
+function getScheduleLabel(preset: Preset): string {
+  if (preset.schedule_mode === 'none') return t('日時なし')
+  if (preset.schedule_mode === 'date') return t('日付のみ')
+  return preset.time
+}
 </script>
 
 <template>
@@ -150,8 +177,8 @@ function getTypeIcon(type: string): string {
               {{ $t(getTypeLabel(preset.type)) }}
             </div>
             <div class="preset-time">
-              <Icon name="mdi:clock-outline" />
-              {{ preset.time }}
+              <Icon :name="getScheduleIcon(preset)" />
+              {{ getScheduleLabel(preset) }}
             </div>
           </div>
           <div class="preset-title">

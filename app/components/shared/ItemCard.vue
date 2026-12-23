@@ -5,15 +5,17 @@
  */
 import type { Item } from '~/types/item'
 import { useItemsStore } from '~/stores/items'
-import { formatTime, formatDisplayDate } from '~/utils/dateHelpers'
+import { useSettingsStore } from '~/stores/settings'
+import { formatTime, formatDisplayDate, getEffectiveDateForTime } from '~/utils/dateHelpers'
 import { formatCurrency } from '~/utils/formatters'
 import ItemEditModal from '~/components/shared/ItemEditModal.vue'
+import TodoScheduleQuickMenu from '~/components/shared/TodoScheduleQuickMenu.vue'
 import ExpenseCategoryBadge from '~/components/shared/ExpenseCategoryBadge.vue'
 
 const props = defineProps<{
   item: Item
   clickable?: boolean
-  showDate?: boolean // 日付を表示するかどうか（検索画面用）
+  showDate?: boolean // 日付を表示するかどうか（検索画面・TODO専用画面用）
 }>()
 
 const emit = defineEmits<{
@@ -27,12 +29,15 @@ function handleClick() {
 }
 
 const itemsStore = useItemsStore()
+const settingsStore = useSettingsStore()
 const categories = useExpenseCategoriesStore()
+const { t } = useI18n()
 const category = computed(() => props.item.type === 'expense' && props.item.categoryId
   ? categories.byId.get(props.item.categoryId)
   : undefined)
 
 const showEditModal = ref(false)
+const showQuickSchedule = ref(false)
 
 /**
  * 完了状態を切り替える
@@ -68,18 +73,33 @@ function handleCloseModal() {
 const typeLabel = computed(() => {
   switch (props.item.type) {
     case 'todo': return 'TODO'
-    case 'expense': return '支出'
-    case 'income': return '収入'
+    case 'expense': return t('支出')
+    case 'income': return t('収入')
     default: return ''
   }
 })
 
 /**
- * 予定通りに実行されたかどうかを判定
- * 実行時刻が設定されている場合のみ判定を行う
+ * 表示用の日付ラベル（showDate=true 時に Invalid Date を発生させない）
+ */
+const displayDateLabel = computed(() => {
+  if (props.item.schedule_mode === 'datetime') {
+    return formatDisplayDate(props.item.scheduled_at)
+  }
+  if (props.item.schedule_mode === 'date') {
+    return formatDisplayDate(props.item.scheduled_date)
+  }
+  if (props.item.is_completed && props.item.executed_at) {
+    return formatDisplayDate(getEffectiveDateForTime(props.item.executed_at, settingsStore.dateChangeLine))
+  }
+  return ''
+})
+
+/**
+ * 予定通りに実行されたかどうかを判定（datetime モードかつ実行時刻がある場合のみ）
  */
 const executionStatus = computed(() => {
-  if (!props.item.executed_at) return null
+  if (props.item.schedule_mode !== 'datetime' || !props.item.executed_at) return null
 
   const scheduled = new Date(props.item.scheduled_at)
   const executed = new Date(props.item.executed_at)
@@ -108,34 +128,59 @@ const executionStatus = computed(() => {
     <div class="item-header">
       <UiCheckbox
         :model-value="item.is_completed"
-        aria-label="完了状態を切り替え"
+        :aria-label="$t('完了状態を切り替え')"
         @update:model-value="handleToggleComplete"
       />
       <div class="item-info">
-        <!-- 日付（showDateがtrueの場合のみ表示） -->
+        <!-- 日付（showDateがtrueかつ表示すべき日付がある場合） -->
         <span
-          v-if="showDate"
+          v-if="showDate && displayDateLabel"
           class="date"
         >
           <Icon
             name="mdi:calendar"
             class="date-icon"
           />
-          {{ formatDisplayDate(item.scheduled_at) }}
+          {{ displayDateLabel }}
         </span>
-        <!-- 予定時刻 -->
-        <span class="time scheduled">
+        <!-- 予定時刻（datetime） -->
+        <span
+          v-if="item.schedule_mode === 'datetime'"
+          class="time scheduled"
+        >
           <Icon
             name="mdi:clock-outline"
             class="time-icon"
           />
           {{ formatTime(item.scheduled_at) }}
         </span>
-        <!-- 実行時刻（設定されている場合表示） -->
+        <!-- 時刻未定バッジ（date） -->
+        <span
+          v-else-if="item.schedule_mode === 'date'"
+          class="time scheduled schedule-tag-date"
+        >
+          <Icon
+            name="mdi:calendar-blank-outline"
+            class="time-icon"
+          />
+          {{ $t('時刻未定') }}
+        </span>
+        <!-- 日時なしバッジ（none） -->
+        <span
+          v-else
+          class="time scheduled schedule-tag-none"
+        >
+          <Icon
+            name="mdi:calendar-remove-outline"
+            class="time-icon"
+          />
+          {{ $t('日時なし') }}
+        </span>
+        <!-- 実行・完了時刻（設定されている場合表示） -->
         <span
           v-if="item.executed_at"
           class="time executed"
-          :class="executionStatus"
+          :class="executionStatus ?? 'neutral'"
         >
           <Icon
             name="mdi:check-circle-outline"
@@ -149,8 +194,8 @@ const executionStatus = computed(() => {
 
     <div
       class="item-content"
-      role="button"
-      tabindex="0"
+      :role="clickable ? 'button' : undefined"
+      :tabindex="clickable ? 0 : undefined"
       @click="handleClick"
       @keydown.enter="handleClick"
     >
@@ -259,8 +304,17 @@ const executionStatus = computed(() => {
         v-if="item.type === 'todo'"
         variant="secondary"
         icon
+        :aria-label="$t('予定を設定')"
+        @click.stop="showQuickSchedule = true"
+      >
+        <Icon name="mdi:calendar-clock" />
+      </UiButton>
+      <UiButton
+        v-if="item.type === 'todo'"
+        variant="secondary"
+        icon
         :aria-label="item.is_important ? $t('重要フラグを解除') : $t('重要としてマーク')"
-        @click="handleToggleImportant"
+        @click.stop="handleToggleImportant"
       >
         <Icon
           :name="item.is_important ? 'mdi:star' : 'mdi:star-outline'"
@@ -270,12 +324,19 @@ const executionStatus = computed(() => {
       <UiButton
         variant="secondary"
         icon
-        aria-label="編集"
-        @click="handleEdit"
+        :aria-label="$t('編集')"
+        @click.stop="handleEdit"
       >
         <Icon name="mdi:pencil" />
       </UiButton>
     </div>
+
+    <TodoScheduleQuickMenu
+      v-if="item.type === 'todo' && showQuickSchedule"
+      :show="showQuickSchedule"
+      :item="item"
+      @close="showQuickSchedule = false"
+    />
 
     <ItemEditModal
       v-if="showEditModal"
@@ -365,6 +426,22 @@ $important-color: #ffc107; // 重要タスクの強調色（アンバー/ゴー�
       .dark-mode & {
         color: #b0b0b0;
       }
+
+      &.schedule-tag-date {
+        color: #1976d2;
+
+        .dark-mode & {
+          color: #90caf9;
+        }
+      }
+
+      &.schedule-tag-none {
+        color: #757575;
+
+        .dark-mode & {
+          color: #9e9e9e;
+        }
+      }
     }
 
     &.executed {
@@ -380,6 +457,10 @@ $important-color: #ffc107; // 重要タスクの強調色（アンバー/ゴー�
 
       &.late {
         color: #f44336;
+      }
+
+      &.neutral {
+        color: #4caf50;
       }
     }
   }

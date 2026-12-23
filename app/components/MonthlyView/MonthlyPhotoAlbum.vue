@@ -5,11 +5,14 @@
  */
 import type { Item } from '~/types/item'
 import { formatDisplayDate } from '~/utils/dateHelpers'
+import { getItemAggregationDate, getItemSortTimestamp } from '~/utils/itemSchedule'
 
 const props = defineProps<{
   // 表示する月のアイテムリスト
   items: Item[]
 }>()
+
+const settingsStore = useSettingsStore()
 
 const showPhotoGallery = ref(false)
 const selectedItemPhotos = ref<string[]>([])
@@ -25,12 +28,16 @@ const allPhotos = computed(() => {
     photo: string
     itemTitle: string
     itemId: string
-    date: string
+    sortTimestamp: number
     displayDate: string
   }> = []
 
+  const dateChangeLine = settingsStore.dateChangeLine
+
   props.items.forEach((item) => {
-    const dateStr = formatDisplayDate(item.scheduled_at)
+    const aggDate = getItemAggregationDate(item, dateChangeLine)
+    const dateStr = aggDate ? formatDisplayDate(aggDate) : formatDisplayDate(item.created_at)
+    const sortTimestamp = getItemSortTimestamp(item)
 
     // 食事ログの写真
     if (item.mealLog?.photo) {
@@ -38,7 +45,7 @@ const allPhotos = computed(() => {
         photo: item.mealLog.photo,
         itemTitle: item.title,
         itemId: item.id,
-        date: item.scheduled_at.toISOString(),
+        sortTimestamp,
         displayDate: dateStr,
       })
     }
@@ -50,7 +57,7 @@ const allPhotos = computed(() => {
           photo,
           itemTitle: item.title,
           itemId: item.id,
-          date: item.scheduled_at.toISOString(),
+          sortTimestamp,
           displayDate: dateStr,
         })
       })
@@ -58,7 +65,7 @@ const allPhotos = computed(() => {
   })
 
   // 日付順にソート（新しい順）
-  return photos.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+  return photos.sort((a, b) => b.sortTimestamp - a.sortTimestamp)
 })
 
 /**
@@ -92,7 +99,7 @@ function handlePhotoClick(photoData: {
   photo: string
   itemTitle: string
   itemId: string
-  date: string
+  sortTimestamp: number
   displayDate: string
 }) {
   const item = props.items.find(i => i.id === photoData.itemId)

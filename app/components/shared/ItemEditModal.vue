@@ -3,15 +3,21 @@
  * アイテム編集モーダルコンポーネント
  * 既存アイテムの編集・削除機能を提供
  */
-import type { Item, ItemType } from '~/types/item'
+import type { Item, ItemType, ScheduleMode } from '~/types/item'
 import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { useItemsStore } from '~/stores/items'
-import { formatDate, formatYearMonth, parseDate } from '~/utils/dateHelpers'
+import { formatDate, formatDateTime, formatTime, formatYearMonth } from '~/utils/dateHelpers'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
 import { clearMealLogRefs } from '~/utils/mealLog'
 import { applyMealAiEstimationToRefs, type MealAiNutritionEstimation } from '~/utils/mealAi'
 import { ALBUM_MAX_PHOTOS } from '~/utils/constants'
+import {
+  buildScheduledDateTimeExplicit,
+  getEffectiveToday,
+  ItemScheduleError,
+  ItemScheduleTransitionError,
+} from '~/utils/itemSchedule'
 
 const props = defineProps<{
   item: Item
@@ -25,32 +31,54 @@ const { t } = useI18n()
 const itemsStore = useItemsStore()
 const settings = useSettingsStore()
 
+const latestItem = computed(() =>
+  itemsStore.items.find(entry => entry.id === props.item.id) ?? props.item,
+)
+
+const initialEffectiveToday = getEffectiveToday(settings.dateChangeLine)
+
 // フォームの状態
 const title = ref(props.item.title)
 const amount = ref(props.item.amount)
 const type = ref<ItemType>(props.item.type)
-const time = ref(
-  props.item.scheduled_at.toTimeString().slice(0, 5),
+const scheduleMode = ref<ScheduleMode>(props.item.schedule_mode)
+const date = ref(
+  props.item.schedule_mode === 'datetime'
+    ? formatDate(props.item.scheduled_at)
+    : props.item.schedule_mode === 'date'
+      ? props.item.scheduled_date
+      : initialEffectiveToday,
 )
-const date = ref(formatDate(props.item.scheduled_at))
+const time = ref(
+  props.item.schedule_mode === 'datetime'
+    ? formatTime(props.item.scheduled_at)
+    : '12:00',
+)
 const notes = ref(props.item.notes || '')
 const isImportant = ref(props.item.is_important ?? false)
 const categoryError = ref('')
+const scheduleError = ref('')
 
-const scheduledAt = computed(() => {
-  const [hours = 0, minutes = 0] = (time.value || '00:00').split(':').map(Number)
-  const value = parseDate(date.value)
-  value.setHours(hours, minutes, 0, 0)
-  return value
+// 実行日時 / 完了日時の状態
+const executedDate = ref(
+  props.item.executed_at ? formatDate(props.item.executed_at) : '',
+)
+const executedTime = ref(
+  props.item.executed_at ? formatTime(props.item.executed_at) : '',
+)
+
+// 完了済み（executed_at: null）→ none への遷移時に、明示的な完了日時確定を要求する状態
+const needsCompletedAtConfirmation = ref(false)
+// 未完了（手動 executed_at あり）→ none への遷移時に、明示的なクリア確認を要求する状態
+const needsClearExecutedConfirmation = ref(false)
+const confirmClearExecutedAt = ref(false)
+const pendingClearExecutedLabel = ref('')
+
+const scheduledAt = computed<Date | null>(() => {
+  if (scheduleMode.value !== 'datetime' || !date.value) return null
+  return buildScheduledDateTimeExplicit(date.value, time.value || '00:00')
 })
 const { category, changes: categoryChanges } = useExpenseCategoryAssignment(title, type, scheduledAt, props.item)
-
-// 実行時刻（任意）
-const executedTime = ref(
-  props.item.executed_at
-    ? props.item.executed_at.toTimeString().slice(0, 5)
-    : '',
-)
 
 // 食事ログの状態
 const showMealLog = ref(!!props.item.mealLog)
@@ -70,10 +98,70 @@ const showCalculator = ref(false)
 
 const isSubmitting = ref(false)
 
-// オートコンプリート候補を取得（月内の一意のアイテム名）
+// 食事ログ＋日時なしの矛盾チェック（暗黙削除せず警告で日付指定を促す）
+const hasMealLogScheduleConflict = computed(() =>
+  type.value === 'todo' && showMealLog.value && scheduleMode.value === 'none',
+)
+
+// 完了済み none で完了日時入力を表示すべきか
+const showCompletedDateTimeInput = computed(() =>
+  type.value === 'todo' && scheduleMode.value === 'none' && (latestItem.value.is_completed || needsCompletedAtConfirmation.value),
+)
+
+// 未完了 none の場合は通常の実行時刻入力を隠す
+const showStandardExecutedTimeInput = computed(() =>
+  scheduleMode.value !== 'none',
+)
+
+// オートコンプリート候補を取得
 const autocompleteSuggestions = computed(() => {
+  if (scheduleMode.value === 'none' || !date.value) {
+    return itemsStore.getUniqueTodoTitles
+  }
   return itemsStore.getUniqueItemTitlesByMonth(formatYearMonth(date.value))
 })
+
+function prepareUnscheduledExecutedState() {
+  scheduleError.value = ''
+  confirmClearExecutedAt.value = false
+  needsClearExecutedConfirmation.value = false
+  needsCompletedAtConfirmation.value = false
+
+  if (latestItem.value.is_completed) {
+    if (!executedDate.value || !executedTime.value) {
+      const refDate = latestItem.value.executed_at ?? new Date()
+      executedDate.value = formatDate(refDate)
+      executedTime.value = formatTime(refDate)
+      if (!latestItem.value.executed_at) {
+        needsCompletedAtConfirmation.value = true
+      }
+    }
+  }
+  else {
+    const existing = buildCurrentExecutedAt() ?? latestItem.value.executed_at
+    if (existing) {
+      pendingClearExecutedLabel.value = formatDateTime(existing)
+      needsClearExecutedConfirmation.value = true
+    }
+  }
+}
+
+function selectScheduleMode(nextMode: ScheduleMode) {
+  if (type.value !== 'todo' && nextMode !== 'datetime') return
+  scheduleMode.value = nextMode
+  scheduleError.value = ''
+
+  if (nextMode === 'none') {
+    prepareUnscheduledExecutedState()
+  }
+  else {
+    needsCompletedAtConfirmation.value = false
+    needsClearExecutedConfirmation.value = false
+    confirmClearExecutedAt.value = false
+    if (!date.value) date.value = getEffectiveToday(settings.dateChangeLine)
+    if (nextMode === 'datetime' && !time.value) time.value = '12:00'
+  }
+}
 
 /**
  * アイテム種別を選択
@@ -81,29 +169,46 @@ const autocompleteSuggestions = computed(() => {
 function selectType(newType: ItemType) {
   type.value = newType
   showCalculator.value = false
+  scheduleError.value = ''
+  if (newType !== 'todo') {
+    scheduleMode.value = 'datetime'
+    needsCompletedAtConfirmation.value = false
+    needsClearExecutedConfirmation.value = false
+    confirmClearExecutedAt.value = false
+    if (!date.value) date.value = getEffectiveToday(settings.dateChangeLine)
+    if (!time.value) time.value = '12:00'
+  }
+}
+
+function buildCurrentExecutedAt(): Date | null {
+  if (scheduleMode.value === 'none') {
+    if (latestItem.value.is_completed || needsCompletedAtConfirmation.value) {
+      if (!executedDate.value || !executedTime.value) return null
+      return buildScheduledDateTimeExplicit(executedDate.value, executedTime.value)
+    }
+    return null
+  }
+  if (!executedTime.value) return null
+  const baseDate = date.value || getEffectiveToday(settings.dateChangeLine)
+  return buildScheduledDateTimeExplicit(baseDate, executedTime.value)
 }
 
 /**
- * フォーム送信処理
+ * フォーム送信処理（単一 TX 内で最新 DB レコードに対して共通遷移ルールを適用）
  */
 async function handleSubmit() {
-  if (!title.value.trim() || isMealAiBusy.value) return
+  if (!title.value.trim() || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
+  if (needsClearExecutedConfirmation.value && !confirmClearExecutedAt.value) {
+    scheduleError.value = t('実行日時のクリアに同意してから保存してください')
+    return
+  }
 
   isSubmitting.value = true
   try {
     categoryError.value = ''
-    // 実行時刻が設定されている場合のみ変換
-    let executedAt: Date | null = null
-    if (executedTime.value) {
-      const [execHoursStr, execMinutesStr] = executedTime.value.split(':')
-      const execHours = Number(execHoursStr ?? '0')
-      const execMinutes = Number(execMinutesStr ?? '0')
-      executedAt = parseDate(date.value)
-      executedAt.setHours(execHours, execMinutes, 0, 0)
-    }
+    scheduleError.value = ''
 
-    // 食事ログデータ
-    const mealLogData = showMealLog.value
+    const mealLogData = showMealLog.value && type.value !== 'income'
       ? {
           calories: mealCalories.value,
           protein: mealProtein.value,
@@ -114,13 +219,20 @@ async function handleSubmit() {
         }
       : undefined
 
-    await itemsStore.updateItemById(props.item.id, {
+    const catChange = categoryChanges()
+    const hasCategoryChange = 'categoryId' in catChange
+
+    await itemsStore.updateItemWithEdit(props.item.id, {
       title: title.value.trim(),
       amount: type.value === 'todo' ? 0 : amount.value,
       type: type.value,
-      scheduled_at: scheduledAt.value,
-      ...categoryChanges(),
-      executed_at: executedAt,
+      schedule_mode: scheduleMode.value,
+      scheduled_at: scheduleMode.value === 'datetime' ? scheduledAt.value : null,
+      scheduled_date: scheduleMode.value === 'date' ? date.value : null,
+      categoryId: catChange.categoryId,
+      hasCategoryChange,
+      executed_at: buildCurrentExecutedAt(),
+      confirmClearExecutedAt: confirmClearExecutedAt.value,
       notes: notes.value.trim(),
       mealLog: mealLogData,
       photos: albumPhotos.value.length > 0 ? albumPhotos.value : undefined,
@@ -130,9 +242,35 @@ async function handleSubmit() {
     emit('close')
   }
   catch (error) {
-    if (!(error instanceof ExpenseCategoryError)) throw error
-    categoryError.value = t(error.i18nKey)
-    await useExpenseCategoriesStore().fetchCategories()
+    if (error instanceof ExpenseCategoryError) {
+      categoryError.value = t(error.i18nKey)
+      await useExpenseCategoriesStore().fetchCategories()
+      return
+    }
+    if (error instanceof ItemScheduleTransitionError) {
+      if (error.code === 'NEEDS_COMPLETED_AT') {
+        const refDate = error.suggestedExecutedAt ?? new Date()
+        executedDate.value = formatDate(refDate)
+        executedTime.value = formatTime(refDate)
+        needsCompletedAtConfirmation.value = true
+        scheduleError.value = t(error.i18nKey)
+        return
+      }
+      if (error.code === 'NEEDS_CLEAR_EXECUTED_AT_CONFIRMATION') {
+        pendingClearExecutedLabel.value = error.existingExecutedAt ? formatDateTime(error.existingExecutedAt) : ''
+        needsClearExecutedConfirmation.value = true
+        confirmClearExecutedAt.value = false
+        scheduleError.value = t(error.i18nKey)
+        return
+      }
+      scheduleError.value = t(error.i18nKey)
+      return
+    }
+    if (error instanceof ItemScheduleError) {
+      scheduleError.value = t(error.i18nKey)
+      return
+    }
+    throw error
   }
   finally {
     isSubmitting.value = false
@@ -155,6 +293,7 @@ async function handleDelete() {
  */
 function clearExecutedTime() {
   executedTime.value = ''
+  executedDate.value = ''
 }
 
 /**
@@ -297,27 +436,148 @@ function applyCalculatedAmount(value: number) {
         </div>
       </div>
 
-      <div class="form-row">
+      <!-- 予定状態選択（TODOのみ3状態） -->
+      <div
+        v-if="type === 'todo'"
+        class="form-group"
+      >
+        <label>{{ $t('予定') }}</label>
+        <div class="schedule-mode-buttons">
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'none' }"
+            @click="selectScheduleMode('none')"
+          >
+            {{ $t('日時なし') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'date' }"
+            @click="selectScheduleMode('date')"
+          >
+            {{ $t('日付のみ') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'datetime' }"
+            @click="selectScheduleMode('datetime')"
+          >
+            {{ $t('日時指定') }}
+          </UiButton>
+        </div>
+      </div>
+
+      <!-- 食事ログ＋日時なし警告（既存食事ログは消去しない） -->
+      <div
+        v-if="hasMealLogScheduleConflict"
+        class="schedule-warning"
+        role="alert"
+      >
+        <Icon name="mdi:alert-circle-outline" />
+        <div class="warning-body">
+          <p>{{ $t('食事ログ付きTODOには日付の指定が必要です。「日付のみ」または「日時指定」を選択するか、食事ログを削除してください') }}</p>
+          <UiButton
+            variant="secondary"
+            size="small"
+            @click="selectScheduleMode('date')"
+          >
+            {{ $t('日付のみにする') }}
+          </UiButton>
+        </div>
+      </div>
+
+      <!-- 予定関連エラー -->
+      <p
+        v-if="scheduleError"
+        class="schedule-error"
+        role="alert"
+      >
+        {{ scheduleError }}
+      </p>
+
+      <!-- 日付・予定時刻（date / datetime） -->
+      <div
+        v-if="scheduleMode === 'date' || scheduleMode === 'datetime'"
+        class="form-row"
+      >
         <div class="form-group">
           <label for="edit-date">{{ $t('日付') }}</label>
           <UiInput
             id="edit-date"
             v-model="date"
             type="date"
+            required
           />
         </div>
-        <div class="form-group">
+        <div
+          v-if="scheduleMode === 'datetime'"
+          class="form-group"
+        >
           <label for="edit-time">{{ $t('予定時刻') }}</label>
           <UiInput
             id="edit-time"
             v-model="time"
             type="time"
+            required
           />
         </div>
       </div>
 
-      <!-- 実行時刻 -->
-      <div class="form-group">
+      <!-- 完了済み・日時なし TODO の完了日時（明示確定必須） -->
+      <div
+        v-if="showCompletedDateTimeInput"
+        class="completed-datetime-box"
+      >
+        <p class="box-hint">
+          {{ needsCompletedAtConfirmation
+            ? $t('完了済みTODOの予定を解除するには完了日時を確認・確定してください')
+            : $t('完了日時（必須）') }}
+        </p>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="edit-completed-date">{{ $t('完了日') }}</label>
+            <UiInput
+              id="edit-completed-date"
+              v-model="executedDate"
+              type="date"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label for="edit-completed-time">{{ $t('完了時刻') }}</label>
+            <UiInput
+              id="edit-completed-time"
+              v-model="executedTime"
+              type="time"
+              required
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- 未完了・手動実行日時あり → 日時なし変更時の明示確認 -->
+      <div
+        v-if="needsClearExecutedConfirmation && scheduleMode === 'none'"
+        class="clear-executed-confirm"
+        role="alert"
+      >
+        <p>
+          {{ $t('日時なしに変更すると、設定済みの実行日時（{executedAt}）がクリアされます。続行しますか？', { executedAt: pendingClearExecutedLabel }) }}
+        </p>
+        <label class="checkbox-label">
+          <UiCheckbox v-model="confirmClearExecutedAt" />
+          <span>{{ $t('実行日時がクリアされることに同意して予定を解除する') }}</span>
+        </label>
+      </div>
+
+      <!-- 実行時刻（date / datetime 時のみ表示） -->
+      <div
+        v-if="showStandardExecutedTimeInput"
+        class="form-group"
+      >
         <label for="edit-executed-time">
           {{ $t('実行時刻（任意）') }}
         </label>
@@ -326,7 +586,7 @@ function applyCalculatedAmount(value: number) {
             id="edit-executed-time"
             v-model="executedTime"
             type="time"
-            placeholder="未設定"
+            :placeholder="$t('未設定')"
           />
           <UiButton
             v-if="executedTime"
@@ -612,7 +872,7 @@ function applyCalculatedAmount(value: number) {
       </UiButton>
       <UiButton
         variant="primary"
-        :disabled="isSubmitting || isMealAiBusy || !title.trim()"
+        :disabled="isSubmitting || isMealAiBusy || !title.trim() || hasMealLogScheduleConflict || (needsClearExecutedConfirmation && !confirmClearExecutedAt) || (showCompletedDateTimeInput && (!executedDate || !executedTime))"
         @click="handleSubmit"
       >
         <Icon name="mdi:content-save" />
@@ -640,6 +900,95 @@ function applyCalculatedAmount(value: number) {
 </template>
 
 <style lang="scss" scoped>
+/* 予定状態選択ボタン */
+.schedule-mode-buttons {
+  display: flex;
+  gap: 8px;
+
+  .mode-btn {
+    flex: 1;
+    padding: 8px 6px;
+    font-size: 12px;
+
+    &.active {
+      background: #e3f2fd;
+      color: #1976d2;
+      border-color: #2196f3;
+
+      .dark-mode & {
+        background: rgba(33, 150, 243, 0.25);
+        color: #90caf9;
+      }
+    }
+  }
+}
+
+.schedule-warning,
+.clear-executed-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background-color: #fff8e1;
+  border: 1px solid #ffe082;
+  color: #795548;
+  font-size: 13px;
+  line-height: 1.5;
+
+  p {
+    margin: 0;
+  }
+
+  .warning-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: flex-start;
+  }
+
+  .dark-mode & {
+    background-color: rgba(255, 193, 7, 0.12);
+    border-color: rgba(255, 193, 7, 0.35);
+    color: #ffe082;
+  }
+}
+
+.schedule-error {
+  color: #d32f2f;
+  font-size: 13px;
+  margin: 0 0 12px;
+
+  .dark-mode & {
+    color: #ef9a9a;
+  }
+}
+
+.completed-datetime-box {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background-color: #f5f7fa;
+  border: 1px solid #e0e0e0;
+
+  .box-hint {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #555;
+  }
+
+  .dark-mode & {
+    background-color: #262626;
+    border-color: #444;
+
+    .box-hint {
+      color: #c0c0c0;
+    }
+  }
+}
+
 /* 種別選択ボタン */
 .type-buttons {
   display: flex;

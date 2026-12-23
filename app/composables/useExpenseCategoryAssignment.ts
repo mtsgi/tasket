@@ -3,7 +3,7 @@ import { latestExpenseCategory } from '~/utils/expenseCategories'
 
 /** 明示的な未分類（空文字）と、自動補完可能な未選択（undefined）を区別する。 */
 export function useExpenseCategoryAssignment(
-  title: Ref<string>, type: Ref<ItemType>, scheduledAt: ComputedRef<Date>, initial?: Item,
+  title: Ref<string>, type: Ref<ItemType>, scheduledAt: ComputedRef<Date | null>, initial?: Item,
 ) {
   const categories = useExpenseCategoriesStore()
   const items = useItemsStore()
@@ -15,7 +15,7 @@ export function useExpenseCategoryAssignment(
       if (manual.value !== undefined) return manual.value
       if (initial?.type === 'expense' && initial.categoryId) return initial.categoryId
       if (preset.value && categories.byId.has(preset.value)) return preset.value
-      if (type.value !== 'expense' || (initial?.type === 'expense' && initial.title === title.value.trim())) return ''
+      if (type.value !== 'expense' || !scheduledAt.value || (initial?.type === 'expense' && initial.title === title.value.trim())) return ''
       return latestExpenseCategory(items.items, categories.byId, title.value, scheduledAt.value, initial?.id) ?? ''
     },
     set(value: string) {

@@ -13,7 +13,7 @@ const food = 'expense-food'
 const other = 'expense-other'
 const preset: Preset = {
   id: 'preset', type: 'expense', categoryId: food, title: 'Lunch',
-  time: '12:00', amount: 750, notes: 'Memo', created_at: new Date('2026-12-01T00:00:00Z'),
+  schedule_mode: 'datetime', time: '12:00', amount: 750, notes: 'Memo', created_at: new Date('2026-12-01T00:00:00Z'),
 }
 
 afterEach(async () => {

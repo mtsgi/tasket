@@ -73,6 +73,19 @@ describe('usePresetsStore', () => {
         expect(result[1]!.time).toBe('10:00')
         expect(result[2]!.time).toBe('02:00')
       })
+
+      it('3状態TODOプリセットは 日時なし → 日付のみ → 時刻指定 の順で並ぶ', async () => {
+        const { createUnscheduledPreset, createDateOnlyPreset } = await import('../helpers/factories')
+        const store = usePresetsStore()
+        store.presets = [
+          createPreset({ id: 'p-dt', type: 'todo', time: '09:00' }),
+          createDateOnlyPreset({ id: 'p-date' }),
+          createUnscheduledPreset({ id: 'p-none' }),
+        ]
+
+        const result = store.getPresetsByTypeSorted('todo', 0)
+        expect(result.map(p => p.id)).toEqual(['p-none', 'p-date', 'p-dt'])
+      })
     })
   })
 
@@ -97,6 +110,7 @@ describe('usePresetsStore', () => {
         const store = usePresetsStore()
         const result = await store.createPreset({
           title: '昼食代',
+          schedule_mode: 'datetime',
           time: '12:00',
           type: 'expense',
           amount: 1000,
@@ -108,6 +122,32 @@ describe('usePresetsStore', () => {
         expect(result.amount).toBe(1000)
         // unshift で先頭に追加される
         expect(store.presets[0]!.title).toBe('昼食代')
+      })
+
+      it('日時なし・日付のみのTODOプリセットを作成できる', async () => {
+        const { addPreset } = await import('~/utils/db')
+        const store = usePresetsStore()
+
+        const unscheduled = await store.createPreset({
+          title: '買い物メモ',
+          schedule_mode: 'none',
+          time: null,
+          type: 'todo',
+          amount: 0,
+        })
+        expect(unscheduled.schedule_mode).toBe('none')
+        expect(unscheduled.time).toBeNull()
+
+        const dateOnly = await store.createPreset({
+          title: 'ゴミ出し',
+          schedule_mode: 'date',
+          time: null,
+          type: 'todo',
+          amount: 0,
+        })
+        expect(dateOnly.schedule_mode).toBe('date')
+        expect(dateOnly.time).toBeNull()
+        expect(addPreset).toHaveBeenCalledTimes(2)
       })
     })
 

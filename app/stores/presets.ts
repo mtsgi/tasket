@@ -1,11 +1,13 @@
 /**
  * Piniaストア: プリセット管理
  * よく使うタスク設定をプリセットとして保存・管理します。
+ * TODO プリセットは日時なし（none）・日付のみ（date）・時刻指定（datetime）の 3 状態に対応します。
  */
 import { defineStore } from 'pinia'
 import { v4 as uuidv4 } from 'uuid'
-import type { Preset, ItemType } from '~/types/item'
+import type { ItemType, Preset, PresetCreateInput, PresetUpdateChanges } from '~/types/item'
 import { getAllPresets, addPreset, updatePreset, deletePreset } from '~/utils/db'
+import { validatePresetSchedule } from '~/utils/itemSchedule'
 
 export const usePresetsStore = defineStore('presets', {
   /**
@@ -24,7 +26,6 @@ export const usePresetsStore = defineStore('presets', {
     /**
      * 種別でフィルタリングされたプリセットを取得
      * @param type - アイテム種別
-     * @returns 指定された種別のプリセットリスト
      */
     getPresetsByType: (state) => {
       return (type: ItemType) => {
@@ -33,36 +34,41 @@ export const usePresetsStore = defineStore('presets', {
     },
 
     /**
-     * 種別でフィルタリングし、時刻順にソートされたプリセットを取得
-     * 日付変更線を考慮してソート（日付変更線以降の時刻から順に並べる）
+     * 種別でフィルタリングし、予定状態・時刻順にソートされたプリセットを取得
+     * 並び順: 日時なし（作成降順）→ 日付のみ（作成降順）→ 時刻指定（日付変更線考慮の時刻昇順）
      * @param type - アイテム種別
      * @param dateChangeLine - 日付変更線の時刻（0-23時）
-     * @returns 指定された種別のプリセットリスト（時刻順）
      */
     getPresetsByTypeSorted: (state) => {
       return (type: ItemType, dateChangeLine: number) => {
         const filtered = state.presets.filter(preset => preset.type === type)
 
-        // 時刻順にソート（日付変更線を考慮）
-        return filtered.sort((a, b) => {
-          // 時刻文字列（HH:mm）を時間数値に変換
-          const [aHour = 0, aMinute = 0] = a.time.split(':').map(Number)
-          const [bHour = 0, bMinute = 0] = b.time.split(':').map(Number)
+        const modeRank = (preset: Preset) => {
+          if (preset.schedule_mode === 'none') return 0
+          if (preset.schedule_mode === 'date') return 1
+          return 2
+        }
 
-          // 日付変更線からの相対位置を計算
-          // 日付変更線より前の時刻は、24時間を加算して後ろに配置
-          const getRelativeMinutes = (hour: number, minute: number) => {
-            if (hour < dateChangeLine) {
-              // 日付変更線より前の時刻は翌日扱い
-              return (hour + 24) * 60 + minute
-            }
-            return hour * 60 + minute
+        const getRelativeMinutes = (time: string) => {
+          const [hour = 0, minute = 0] = time.split(':').map(Number)
+          if (hour < dateChangeLine) {
+            return (hour + 24) * 60 + minute
+          }
+          return hour * 60 + minute
+        }
+
+        return filtered.slice().sort((a, b) => {
+          const rankDiff = modeRank(a) - modeRank(b)
+          if (rankDiff !== 0) return rankDiff
+
+          if (a.schedule_mode === 'datetime' && b.schedule_mode === 'datetime') {
+            const timeDiff = getRelativeMinutes(a.time) - getRelativeMinutes(b.time)
+            if (timeDiff !== 0) return timeDiff
           }
 
-          const aRelative = getRelativeMinutes(aHour, aMinute)
-          const bRelative = getRelativeMinutes(bHour, bMinute)
-
-          return aRelative - bRelative
+          const createdDiff = b.created_at.getTime() - a.created_at.getTime()
+          if (createdDiff !== 0) return createdDiff
+          return a.id.localeCompare(b.id)
         })
       }
     },
@@ -92,26 +98,21 @@ export const usePresetsStore = defineStore('presets', {
     /**
      * 新しいプリセットを作成
      * @param data - プリセットデータ（ID、作成日時は自動生成）
-     * @returns 作成されたプリセット
      */
-    async createPreset(data: {
-      title: string
-      time: string
-      type: ItemType
-      amount?: number
-      notes?: string
-      categoryId?: string
-    }) {
-      const newPreset: Preset = {
+    async createPreset(data: PresetCreateInput) {
+      const mode = data.type === 'todo' ? (data.schedule_mode ?? 'datetime') : 'datetime'
+      const candidate: Record<string, unknown> = {
         id: uuidv4(),
         title: data.title,
-        time: data.time,
         type: data.type,
+        schedule_mode: mode,
+        time: mode === 'datetime' ? data.time : null,
         ...(data.type === 'expense' && data.categoryId ? { categoryId: data.categoryId } : {}),
-        amount: data.amount || 0,
+        amount: data.type === 'todo' ? 0 : (data.amount || 0),
         notes: data.notes || '',
         created_at: new Date(),
       }
+      const newPreset = validatePresetSchedule(candidate)
       await addPreset(newPreset)
       this.presets.unshift(newPreset) // 先頭に追加（新しい順）
       return newPreset
@@ -121,9 +122,8 @@ export const usePresetsStore = defineStore('presets', {
      * プリセットを更新
      * @param id - プリセットID
      * @param data - 更新するデータ
-     * @returns 更新されたプリセット、または見つからない場合はnull
      */
-    async updatePresetById(id: string, data: Partial<Omit<Preset, 'id' | 'created_at'>>) {
+    async updatePresetById(id: string, data: PresetUpdateChanges) {
       if (!this.presets.some(preset => preset.id === id)) return null
       const updatedPreset = await updatePreset(id, data)
       if (!updatedPreset) return null

@@ -25,27 +25,154 @@ export interface DailyActivity {
 }
 
 /**
- * アイテムのデータ構造
- * すべてのタスクと収支を統一的に管理するためのインターフェース
+ * アイテム・プリセットの予定状態モード
+ * - none: 日時なし（予定日・予定時刻なし、TODOのみ）
+ * - date: 日付のみ（時刻未定、YYYY-MM-DD を保存、TODOのみ）
+ * - datetime: 日付＋時刻（従来の scheduled_at: Date を保存、全種別）
  */
-export interface Item {
+export type ScheduleMode = 'none' | 'date' | 'datetime'
+
+/**
+ * アイテム共通フィールド
+ */
+interface ItemBase {
   id: string // 一意のID（UUID）
   title: string // アイテム名
   amount: number // 金額（TODOの場合は0）
-  type: ItemType // アイテムの種別
   categoryId?: string // 支出カテゴリのID
   is_completed: boolean // 完了状態
   is_important: boolean // 重要フラグ（TODOで使用）
-  scheduled_at: Date // 予定日時
-  executed_at: Date | null // 実行日時（完了時に設定）
+  executed_at: Date | null // 実行日時（完了時または手動で設定）
   created_at: Date // 作成日時
   notes: string // 備考
 
-  // 食事ログ関連（type='todo'で食事の場合に使用）
-  mealLog?: MealLog // 食事ログデータ
-
-  // アルバム機能（TODO用の写真）
+  // アルバム機能（写真）
   photos?: string[] // 写真の配列（Base64エンコードされた画像データ）
+}
+
+/** 日時なし TODO（食事ログ不可・ダミー日時を持たない） */
+export interface UnscheduledTodoItem extends ItemBase {
+  type: 'todo'
+  schedule_mode: 'none'
+  scheduled_at: null
+  scheduled_date: null
+  mealLog?: undefined
+}
+
+/** 日付のみ TODO（時刻未定・YYYY-MM-DD を保存しダミーの00:00を保存しない） */
+export interface DateOnlyTodoItem extends ItemBase {
+  type: 'todo'
+  schedule_mode: 'date'
+  scheduled_at: null
+  scheduled_date: string // YYYY-MM-DD
+  mealLog?: MealLog
+}
+
+/** 日時指定 TODO */
+export interface DateTimeTodoItem extends ItemBase {
+  type: 'todo'
+  schedule_mode: 'datetime'
+  scheduled_at: Date
+  scheduled_date: null
+  mealLog?: MealLog
+}
+
+export type TodoItem = UnscheduledTodoItem | DateOnlyTodoItem | DateTimeTodoItem
+
+/** 支出アイテム（日時必須） */
+export interface ExpenseItem extends ItemBase {
+  type: 'expense'
+  schedule_mode: 'datetime'
+  scheduled_at: Date
+  scheduled_date: null
+  mealLog?: MealLog
+}
+
+/** 収入アイテム（日時必須） */
+export interface IncomeItem extends ItemBase {
+  type: 'income'
+  schedule_mode: 'datetime'
+  scheduled_at: Date
+  scheduled_date: null
+  mealLog?: undefined
+}
+
+/**
+ * アイテムのデータ構造
+ * すべてのタスクと収支を統一的に管理するための判別ユニオン型
+ */
+export type Item = TodoItem | ExpenseItem | IncomeItem
+
+/** アイテム新規作成時の入力型 */
+export type ItemCreateInput = {
+  title: string
+  amount: number
+  type: ItemType
+  notes?: string
+  categoryId?: string
+  mealLog?: MealLog
+  photos?: string[]
+  is_important?: boolean
+  is_completed?: boolean
+  executed_at?: Date | null
+} & (
+  | { schedule_mode?: 'datetime', scheduled_at: Date, scheduled_date?: null }
+  | { schedule_mode: 'date', scheduled_date: string, scheduled_at?: null }
+  | { schedule_mode: 'none', scheduled_at?: null, scheduled_date?: null }
+)
+
+/** アイテム部分更新用の入力型 */
+export interface ItemUpdateChanges {
+  title?: string
+  amount?: number
+  type?: ItemType
+  categoryId?: string
+  is_completed?: boolean
+  is_important?: boolean
+  schedule_mode?: ScheduleMode
+  scheduled_at?: Date | null
+  scheduled_date?: string | null
+  executed_at?: Date | null
+  notes?: string
+  mealLog?: MealLog | undefined
+  photos?: string[] | undefined
+}
+
+/** TODO カード簡易メニュー等からの予定状態遷移インテント */
+export type TodoScheduleIntent
+  = | {
+    schedule_mode: 'none'
+    /** 完了済みかつ既存 executed_at が null の場合に利用者が明示確定した完了日時 */
+    completedAt?: Date
+    /** 未完了かつ既存 executed_at が非 null の場合に利用者が明示承認したクリア確認 */
+    confirmClearExecutedAt?: boolean
+  }
+  | {
+    schedule_mode: 'date'
+    scheduled_date: string
+  }
+  | {
+    schedule_mode: 'datetime'
+    scheduled_at: Date
+  }
+
+/** 編集モーダル保存用の入力型 */
+export interface ItemEditPayload {
+  title: string
+  amount: number
+  type: ItemType
+  schedule_mode: ScheduleMode
+  scheduled_at: Date | null
+  scheduled_date: string | null
+  categoryId?: string
+  hasCategoryChange?: boolean
+  executed_at: Date | null
+  /** 未完了 TODO の手動設定済み実行日時を日時なし変更時にクリアする明示確認 */
+  confirmClearExecutedAt?: boolean
+  notes: string
+  mealLog?: MealLog
+  photos?: string[]
+  is_important: boolean
 }
 
 /**
@@ -143,19 +270,65 @@ export interface ExpenseRankingItem {
   count: number // 出現回数
 }
 
-/**
- * プリセットのデータ構造
- * よく使うタスク設定を保存し、簡単に再利用できるようにする
- */
-export interface Preset {
+/** プリセット共通フィールド */
+interface PresetBase {
   id: string // 一意のID（UUID）
   title: string // プリセット名（アイテム名）
-  time: string // 時刻（HH:mm形式）
-  type: ItemType // アイテムの種別
   categoryId?: string // 支出カテゴリのID
   amount: number // 金額（TODOの場合は0）
   notes: string // 備考
   created_at: Date // 作成日時
+}
+
+/** 日時なし TODO プリセット */
+export interface UnscheduledTodoPreset extends PresetBase {
+  type: 'todo'
+  schedule_mode: 'none'
+  time: null
+}
+
+/** 日付のみ TODO プリセット */
+export interface DateOnlyTodoPreset extends PresetBase {
+  type: 'todo'
+  schedule_mode: 'date'
+  time: null
+}
+
+/** 時刻指定プリセット（全種別） */
+export interface DateTimePreset extends PresetBase {
+  type: ItemType
+  schedule_mode: 'datetime'
+  time: string // 時刻（HH:mm形式）
+}
+
+/**
+ * プリセットのデータ構造
+ * よく使うタスク設定を保存し、簡単に再利用できるようにする
+ */
+export type Preset = UnscheduledTodoPreset | DateOnlyTodoPreset | DateTimePreset
+
+/** プリセット新規作成用の入力型 */
+export type PresetCreateInput = {
+  title: string
+  type: ItemType
+  amount?: number
+  notes?: string
+  categoryId?: string
+} & (
+  | { schedule_mode?: 'datetime', time: string }
+  | { schedule_mode: 'date', time?: null }
+  | { schedule_mode: 'none', time?: null }
+)
+
+/** プリセット部分更新用の入力型 */
+export interface PresetUpdateChanges {
+  title?: string
+  schedule_mode?: ScheduleMode
+  time?: string | null
+  type?: ItemType
+  categoryId?: string
+  amount?: number
+  notes?: string
 }
 
 /**
