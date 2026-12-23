@@ -1,28 +1,29 @@
 /**
  * クラウドストレージアダプターの基底クラス
- * 各クラウドプロバイダーの実装はこのクラスを継承
+ * 各クラウドプロバイダーの実装はこのクラスを継承し、
+ * バックアップデータのJSON化・圧縮・解凍・パースは共通コーデックへ分離してバイナリ転送に専念する。
  */
-
-import type { BackupData } from '~/types/cloudBackup'
+import type { CloudDownloadResult, CloudTransferOptions, CloudUploadPayload } from '~/types/cloudBackup'
 
 export abstract class BaseCloudAdapter {
   /**
-   * データをアップロード
-   * @param data - アップロードするデータ
-   * @param filename - ファイル名
-   * @returns アップロード先のパス
+   * バイナリバックアップをアップロード
+   * @param payload - アップロードするバイナリペイロード（Blob、ファイル名、Content-Type、サイズ）
+   * @param options - 進捗・キャンセルオプション
+   * @returns アップロード先のリモートパス
    */
-  abstract upload(data: BackupData, filename: string): Promise<string>
+  abstract upload(payload: CloudUploadPayload, options?: CloudTransferOptions): Promise<string>
 
   /**
-   * データをダウンロード
-   * @param path - ダウンロード元のパス
-   * @returns ダウンロードしたデータ
+   * バックアップをストリームとしてダウンロード
+   * @param path - ダウンロード元のリモートパス
+   * @param options - 進捗・キャンセルオプション
+   * @returns ストリームとメタデータ（サイズ上限監視・マジックバイト判別は呼び出し側で実施）
    */
-  abstract download(path: string): Promise<BackupData>
+  abstract download(path: string, options?: CloudTransferOptions): Promise<CloudDownloadResult>
 
   /**
-   * バックアップファイルのリストを取得
+   * バックアップファイルのリストを取得（旧 .json および新 .json.gz の双方を対象とする）
    * @returns バックアップファイルのリスト
    */
   abstract list(): Promise<Array<{ path: string, size: number, lastModified: Date }>>

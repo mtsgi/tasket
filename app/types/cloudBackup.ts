@@ -75,6 +75,13 @@ export interface SerializedHealthData extends Omit<HealthData, 'created_at' | 'u
 }
 
 /**
+ * クラウドバックアップの圧縮設定
+ * - gzip: gzip 圧縮 JSON (.json.gz)（既定・推奨）
+ * - none: 非圧縮 JSON (.json)
+ */
+export type CloudBackupCompression = 'gzip' | 'none'
+
+/**
  * クラウドバックアップ設定のデータ構造
  */
 export interface CloudBackupConfig {
@@ -96,6 +103,7 @@ export interface CloudBackupConfig {
   isEnabled: boolean // この設定を有効にするか
   autoBackup: boolean // 自動バックアップを有効にするか
   autoBackupInterval?: number // 自動バックアップの間隔（時間）
+  compression?: CloudBackupCompression // 圧縮設定（未設定時は 'gzip'）
 
   created_at: Date // 作成日時
   updated_at: Date // 更新日時
@@ -110,11 +118,40 @@ export interface BackupHistory {
   configId: string // 使用した設定のID
   status: 'success' | 'failed' | 'in-progress' // バックアップ状態
   type: 'manual' | 'auto' // バックアップ種別
-  size?: number // バックアップサイズ（バイト）
+  size?: number // 実際の保存・転送バイト数（圧縮時は圧縮後サイズ）
+  uncompressedSize?: number // 圧縮前のJSONバイト数（任意）
+  format?: 'gzip' | 'json' // 保存形式（任意）
   itemCount?: number // バックアップしたアイテム数
   error?: string // エラーメッセージ（失敗時）
   remotePath?: string // リモートパス
   created_at: Date // バックアップ実行日時
+}
+
+/**
+ * クラウドへのバイナリアップロードペイロード
+ */
+export interface CloudUploadPayload {
+  blob: Blob
+  filename: string
+  contentType: 'application/gzip' | 'application/json'
+  size: number
+}
+
+/**
+ * クラウドからのストリームダウンロード結果
+ */
+export interface CloudDownloadResult {
+  stream: ReadableStream<Uint8Array>
+  contentLength?: number
+  contentType?: string
+}
+
+/**
+ * クラウド転送時の進捗・中断オプション
+ */
+export interface CloudTransferOptions {
+  signal?: AbortSignal
+  onProgress?: (loaded: number, total?: number) => void
 }
 
 /**

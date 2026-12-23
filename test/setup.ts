@@ -12,6 +12,7 @@ vi.mock('~/utils/db', () => ({
   saveDailyActivity: vi.fn().mockResolvedValue(undefined),
   // Item 関連
   getAllItems: vi.fn().mockResolvedValue([]),
+  getItemsCount: vi.fn().mockResolvedValue(0),
   getItemById: vi.fn().mockResolvedValue(undefined),
   addItem: vi.fn().mockResolvedValue(undefined),
   updateItem: vi.fn().mockResolvedValue(undefined),

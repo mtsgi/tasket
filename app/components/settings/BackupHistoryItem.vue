@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * バックアップ履歴アイテムコンポーネント
- * バックアップ履歴の1件分の表示を担当
+ * バックアップ履歴の1件分の表示を担当（実転送サイズ・圧縮形式・圧縮前サイズ対応）
  */
 import type { BackupHistory } from '~/types/cloudBackup'
 
@@ -40,17 +40,29 @@ function formatFileSize(bytes: number): string {
       <div class="history-header">
         <span class="history-type">{{ t(history.type === 'manual' ? '手動' : '自動') }}</span>
         <span class="history-status">{{ t(history.status === 'success' ? '成功' : history.status === 'failed' ? '失敗' : '実行中') }}</span>
+        <span
+          v-if="history.format"
+          class="history-format"
+          :class="history.format"
+        >
+          {{ history.format === 'gzip' ? t('圧縮 (.json.gz)') : t('非圧縮 (.json)') }}
+        </span>
       </div>
       <div class="history-details">
         <span>{{ formatDateTime(history.created_at) }}</span>
-        <span v-if="history.size !== undefined">{{ formatFileSize(history.size) }}</span>
+        <span v-if="history.size !== undefined">
+          {{ formatFileSize(history.size) }}
+          <template v-if="history.format === 'gzip' && history.uncompressedSize !== undefined && history.uncompressedSize > 0">
+            ({{ t('圧縮前') }}: {{ formatFileSize(history.uncompressedSize) }})
+          </template>
+        </span>
         <span v-if="history.itemCount !== undefined">{{ history.itemCount }}{{ t('件') }}</span>
       </div>
       <div
         v-if="history.error"
         class="history-error"
       >
-        {{ history.error }}
+        {{ t(history.error) }}
       </div>
     </div>
   </div>
@@ -89,16 +101,19 @@ function formatFileSize(bytes: number): string {
 
 .history-info {
   flex: 1;
+  min-width: 0;
 }
 
 .history-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-bottom: 4px;
 
   .history-type,
-  .history-status {
+  .history-status,
+  .history-format {
     font-size: 12px;
     padding: 2px 8px;
     border-radius: 4px;
@@ -113,10 +128,28 @@ function formatFileSize(bytes: number): string {
       color: #b0b0b0;
     }
   }
+
+  .history-format {
+    &.gzip {
+      background-color: rgba(74, 144, 217, 0.12);
+      color: #4a90d9;
+    }
+
+    &.json {
+      background-color: #f5f5f5;
+      color: #666;
+
+      .dark-mode & {
+        background-color: #333;
+        color: #b0b0b0;
+      }
+    }
+  }
 }
 
 .history-details {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
   font-size: 12px;
   color: #999;
@@ -126,5 +159,6 @@ function formatFileSize(bytes: number): string {
   font-size: 12px;
   color: #f44336;
   margin-top: 4px;
+  word-break: break-word;
 }
 </style>

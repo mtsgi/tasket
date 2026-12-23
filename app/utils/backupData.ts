@@ -1,6 +1,13 @@
 import { v4 as uuidv4 } from 'uuid'
-import type { BackupData } from '~/types/cloudBackup'
+import type { BackupData, SerializedItem } from '~/types/cloudBackup'
 import type { AppSettings, DailyActivity, DayTitle, ExpenseCategory, HealthData, Item, Preset, Routine, RoutineLog } from '~/types/item'
+import {
+  BackupCodecError,
+  MAX_BACKUP_UNCOMPRESSED_BYTES,
+  throwIfAborted,
+  utf8ByteLength,
+  type BackupProgress,
+} from '~/utils/backupCodec'
 import { commitTransaction, getDB, normalizeItem } from '~/utils/db'
 import { assignCategory } from '~/utils/expenseCategoryDb'
 import { categoryChartType, defaultExpenseCategories, expenseCategoryIcons, ExpenseCategoryError, sameCategoryDefinition, sortCategories } from '~/utils/expenseCategories'
@@ -10,6 +17,17 @@ import { parseDailyActivities } from '~/utils/streak'
 const VERSION = 10
 const backupStores = ['items', 'presets', 'expenseCategories', 'routines', 'routineLogs', 'dayTitles', 'appSettings', 'healthData', 'dailyActivities'] as const
 const settingsId = 'app-settings'
+const DEFAULT_SNAPSHOT_CHUNK_BYTES = 4 * 1024 * 1024
+
+function serializeItem(raw: Item): SerializedItem {
+  const item = normalizeItem(raw)
+  return {
+    ...item,
+    scheduled_at: item.scheduled_at.toISOString(),
+    executed_at: item.executed_at?.toISOString() ?? null,
+    created_at: item.created_at.toISOString(),
+  }
+}
 
 /** JSONとクラウドで同じ時点の支出・カテゴリ・プリセットを読み取る。 */
 export async function createBackupData(): Promise<BackupData> {
@@ -30,12 +48,7 @@ export async function createBackupData(): Promise<BackupData> {
   return {
     version: VERSION,
     exportedAt: new Date().toISOString(),
-    items: items.map(normalizeItem).map(item => ({
-      ...item,
-      scheduled_at: item.scheduled_at.toISOString(),
-      executed_at: item.executed_at?.toISOString() ?? null,
-      created_at: item.created_at.toISOString(),
-    })),
+    items: items.map(serializeItem),
     presets: presets.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
     expenseCategories: sortCategories(categories),
     routines: routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
@@ -44,6 +57,160 @@ export async function createBackupData(): Promise<BackupData> {
     appSettings: appSettings.map(row => ({ ...row, updated_at: isoDate(row.updated_at) })),
     healthData: healthData.map(row => ({ ...row, created_at: isoDate(row.created_at), updated_at: isoDate(row.updated_at) })),
     dailyActivities: dailyActivities.map(row => ({ ...row, firstOpenedAt: isoDate(row.firstOpenedAt) })),
+  }
+}
+
+export interface BackupSnapshotBlobParts {
+  blobParts: Array<Blob | null>
+  itemCount: number
+  uncompressedBytes: number
+  exportedAt: string
+}
+
+/**
+ * 全9ストアを単一 readonly トランザクション内で原子的に読み取り、
+ * items は openCursor() で1件ずつ走査しながら 4MiB 単位のコンパクト JSON Blob パーツへ分割する。
+ *
+ * - トランザクション内で非 IDB の非同期処理を行わないため TransactionInactiveError を起こさず、
+ *   別タブの追加・編集・削除・カテゴリ変更から完全に隔離された単一時点スナップショットを保証する。
+ * - ヘッダー・区切り文字・全9ストアを含む厳密な UTF-8 バイト数を逐次計測し、
+ *   maxUncompressedBytes（既定 512 MiB）を超過した場合は復元不能バックアップの生成を防ぐため即時中止する。
+ */
+export async function createBackupSnapshotBlobParts(options: {
+  maxUncompressedBytes?: number
+  chunkBytes?: number
+  signal?: AbortSignal
+  onProgress?: (progress: BackupProgress) => void
+} = {}): Promise<BackupSnapshotBlobParts> {
+  const maxUncompressedBytes = options.maxUncompressedBytes ?? MAX_BACKUP_UNCOMPRESSED_BYTES
+  const chunkBytes = options.chunkBytes ?? DEFAULT_SNAPSHOT_CHUNK_BYTES
+  const { signal, onProgress } = options
+
+  throwIfAborted(signal)
+
+  const exportedAt = new Date().toISOString()
+  const db = await getDB()
+  const tx = db.transaction(backupStores, 'readonly')
+  const txSettled = tx.done.catch(() => {})
+
+  const abortTxSafely = () => {
+    try {
+      tx.abort()
+    }
+    catch {
+      // 既に完了・中止済みの場合は無視
+    }
+  }
+
+  let uncompressedBytes = 0
+  let batch: string[] = []
+  let batchBytes = 0
+  const blobParts: Array<Blob | null> = []
+
+  const pushText = (text: string) => {
+    const bytes = utf8ByteLength(text)
+    uncompressedBytes += bytes
+    if (uncompressedBytes > maxUncompressedBytes) {
+      abortTxSafely()
+      throw new BackupCodecError('SIZE_LIMIT_EXCEEDED', 'バックアップデータのサイズが上限を超えています')
+    }
+    batch.push(text)
+    batchBytes += bytes
+    if (batchBytes >= chunkBytes) {
+      blobParts.push(new Blob(batch))
+      batch = []
+      batchBytes = 0
+    }
+  }
+
+  try {
+    const [totalItems, presets, categories, routines, routineLogs, dayTitles, appSettings, healthData, dailyActivities] = await Promise.all([
+      tx.objectStore('items').count(),
+      tx.objectStore('presets').getAll(),
+      tx.objectStore('expenseCategories').getAll(),
+      tx.objectStore('routines').getAll(),
+      tx.objectStore('routineLogs').getAll(),
+      tx.objectStore('dayTitles').getAll(),
+      tx.objectStore('appSettings').getAll(),
+      tx.objectStore('healthData').getAll(),
+      tx.objectStore('dailyActivities').getAll(),
+    ])
+
+    if (signal?.aborted) {
+      abortTxSafely()
+      throwIfAborted(signal)
+    }
+
+    onProgress?.({
+      stage: 'reading',
+      indeterminate: false,
+      percent: totalItems === 0 ? 100 : 0,
+      processedItems: 0,
+      totalItems,
+    })
+
+    pushText(`{"version":${VERSION},"exportedAt":${JSON.stringify(exportedAt)},"items":[`)
+
+    let processedItems = 0
+    let cursor = await tx.objectStore('items').openCursor()
+    while (cursor) {
+      if (signal?.aborted) {
+        abortTxSafely()
+        throwIfAborted(signal)
+      }
+
+      const serialized = serializeItem(cursor.value)
+      pushText((processedItems > 0 ? ',' : '') + JSON.stringify(serialized))
+      processedItems += 1
+
+      if (onProgress && (processedItems % 16 === 0 || processedItems === totalItems)) {
+        onProgress({
+          stage: 'reading',
+          indeterminate: false,
+          percent: totalItems > 0 ? Math.min(100, Math.round((processedItems / totalItems) * 100)) : 100,
+          processedItems,
+          totalItems,
+        })
+      }
+
+      cursor = await cursor.continue()
+    }
+
+    // 同一トランザクションで取得済みの残り8ストアと区切り文字・閉じ括弧を厳密にUTF-8計測しながら結合
+    const metadataTail
+      = `],"presets":${JSON.stringify(presets.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
+        + `,"expenseCategories":${JSON.stringify(sortCategories(categories))}`
+        + `,"routines":${JSON.stringify(routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
+        + `,"routineLogs":${JSON.stringify(routineLogs.map(row => ({ ...row, completed_at: row.completed_at ? isoDate(row.completed_at) : null })))}`
+        + `,"dayTitles":${JSON.stringify(dayTitles.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
+        + `,"appSettings":${JSON.stringify(appSettings.map(row => ({ ...row, updated_at: isoDate(row.updated_at) })))}`
+        + `,"healthData":${JSON.stringify(healthData.map(row => ({ ...row, created_at: isoDate(row.created_at), updated_at: isoDate(row.updated_at) })))}`
+        + `,"dailyActivities":${JSON.stringify(dailyActivities.map(row => ({ ...row, firstOpenedAt: isoDate(row.firstOpenedAt) })))}`
+        + '}'
+
+    pushText(metadataTail)
+
+    if (batch.length > 0) {
+      blobParts.push(new Blob(batch))
+      batch = []
+      batchBytes = 0
+    }
+
+    await tx.done
+
+    return {
+      blobParts,
+      itemCount: processedItems,
+      uncompressedBytes,
+      exportedAt,
+    }
+  }
+  catch (error) {
+    abortTxSafely()
+    await txSettled
+    blobParts.fill(null)
+    batch = []
+    throw error
   }
 }
 
@@ -111,11 +278,20 @@ export function prepareBackupData(input: unknown): PreparedBackup {
   }
 
   requireUniqueIds(data.items)
-  requireUniqueIds(hasCategories ? data.presets! : [])
-  for (const record of [...data.items, ...(hasCategories ? data.presets! : [])]) {
-    if (hasCategories && record.type === 'expense' && record.categoryId !== undefined
-      && (typeof record.categoryId !== 'string' || !categoryIds.has(record.categoryId))) {
-      return invalidBackup('バックアップに支出カテゴリの参照先がありません')
+  const rawPresets = hasCategories ? data.presets! : []
+  requireUniqueIds(rawPresets)
+  if (hasCategories) {
+    for (const record of data.items) {
+      if (record.type === 'expense' && record.categoryId !== undefined
+        && (typeof record.categoryId !== 'string' || !categoryIds.has(record.categoryId))) {
+        return invalidBackup('バックアップに支出カテゴリの参照先がありません')
+      }
+    }
+    for (const record of rawPresets) {
+      if (record.type === 'expense' && record.categoryId !== undefined
+        && (typeof record.categoryId !== 'string' || !categoryIds.has(record.categoryId))) {
+        return invalidBackup('バックアップに支出カテゴリの参照先がありません')
+      }
     }
   }
 
@@ -226,11 +402,33 @@ function mergeCategories(local: ExpenseCategory[], incoming: ExpenseCategory[], 
   return { changes, remappedIds }
 }
 
+/**
+ * DB反映完了後に検証済みオブジェクトの配列参照を空にし、Piniaストア再読込前の到達可能集合を縮小する。
+ * 注: JSエンジンのGC回収を即時強制するものではなく、参照解放によりGC対象化を早める。
+ */
+export function releasePreparedBackupReferences(backup: PreparedBackup): void {
+  backup.items.length = 0
+  backup.presets.length = 0
+  if (backup.categories) backup.categories.length = 0
+  backup.routines.length = 0
+  backup.routineLogs.length = 0
+  backup.dayTitles.length = 0
+  backup.settings.length = 0
+  backup.health.length = 0
+  backup.activities.length = 0
+}
+
 /** ファイル追加とクラウド置換を、参照のあるストアを含めて一度に保存する。 */
 export async function applyBackupData(
-  backup: PreparedBackup, mode: 'merge' | 'replace', resolutions: CategoryConflictResolution[] = [],
+  backup: PreparedBackup,
+  mode: 'merge' | 'replace',
+  resolutions: CategoryConflictResolution[] = [],
+  options: { signal?: AbortSignal } = {},
 ) {
+  // DB書き込み開始直前にもキャンセル状態を確認し、中断済みなら一切書き込まない
+  throwIfAborted(options.signal)
   const db = await getDB()
+  throwIfAborted(options.signal)
   const tx = db.transaction(backupStores, 'readwrite')
   await commitTransaction(tx, async () => {
     const categories = tx.objectStore('expenseCategories')

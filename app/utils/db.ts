@@ -354,6 +354,14 @@ export async function getAllItems(): Promise<Item[]> {
   return items.map(normalizeItem)
 }
 
+/**
+ * アイテム件数のみを軽量に取得（写真データ等をメモリに展開しない）
+ */
+export async function getItemsCount(): Promise<number> {
+  const db = await getDB()
+  return db.count('items')
+}
+
 export function normalizeItem(item: Item): Item {
   return {
     ...item,

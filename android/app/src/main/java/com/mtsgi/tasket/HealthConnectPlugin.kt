@@ -90,6 +90,7 @@ class HealthConnectPlugin : Plugin() {
 
     private var permissionLauncher: ActivityResultLauncher<Set<String>>? = null
     private var pendingPermissionCall: PluginCall? = null
+    private val exportSessionManager = FileExportSessionManager()
 
     override fun load() {
         super.load()
@@ -111,6 +112,11 @@ class HealthConnectPlugin : Plugin() {
                 }
             }
         }
+    }
+
+    override fun handleOnDestroy() {
+        exportSessionManager.abortAll()
+        super.handleOnDestroy()
     }
 
     /**
@@ -326,7 +332,8 @@ class HealthConnectPlugin : Plugin() {
     }
 
     /**
-     * AndroidネイティブでのJSONバックアップ・CSVファイル保存（MediaStore Downloads / Shareシート）
+     * Androidネイティブでの小規模テキストファイル保存（CSV等・既存互換）
+     * Dispatchers.IO 上で実行し、書き込み失敗時は IS_PENDING レコードをクリーンアップする。
      */
     @PluginMethod
     fun exportFile(call: PluginCall) {
@@ -339,54 +346,256 @@ class HealthConnectPlugin : Plugin() {
             return
         }
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = context.contentResolver
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                    ?: throw IllegalStateException("Failed to create download entry")
-
-                resolver.openOutputStream(uri)?.use { outputStream ->
-                    outputStream.write(content.toByteArray(Charsets.UTF_8))
-                }
-
-                contentValues.clear()
-                contentValues.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, contentValues, null, null)
-
-                val result = JSObject()
-                result.put("saved", true)
-                result.put("uri", uri.toString())
-                call.resolve(result)
-            } else {
-                val cacheFile = File(context.cacheDir, filename)
-                cacheFile.writeText(content, Charsets.UTF_8)
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    cacheFile
-                )
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = mimeType
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(Intent.createChooser(shareIntent, filename).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-                val result = JSObject()
-                result.put("saved", true)
-                result.put("uri", uri.toString())
-                call.resolve(result)
-            }
-        } catch (e: Exception) {
-            call.reject("Failed to export file: ${e.message}", e)
+        val hostActivity = activity
+        if (hostActivity == null) {
+            call.reject("Activity is not available")
+            return
         }
+
+        hostActivity.lifecycleScope.launch {
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val resolver = context.contentResolver
+                        val contentValues = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                            ?: throw IllegalStateException("Failed to create download entry")
+                        try {
+                            resolver.openOutputStream(insertedUri)?.use { outputStream ->
+                                outputStream.write(content.toByteArray(Charsets.UTF_8))
+                            } ?: throw IllegalStateException("Failed to open output stream")
+
+                            contentValues.clear()
+                            contentValues.put(MediaStore.Downloads.IS_PENDING, 0)
+                            resolver.update(insertedUri, contentValues, null, null)
+                            insertedUri.toString()
+                        } catch (e: Exception) {
+                            runCatching { resolver.delete(insertedUri, null, null) }
+                            throw e
+                        }
+                    } else {
+                        val cacheFile = File(context.cacheDir, filename)
+                        try {
+                            cacheFile.writeText(content, Charsets.UTF_8)
+                            launchShareSheet(cacheFile, filename, mimeType)
+                        } catch (e: Exception) {
+                            runCatching { cacheFile.delete() }
+                            throw e
+                        }
+                    }
+                }
+
+                val result = JSObject()
+                result.put("saved", true)
+                result.put("uri", uri)
+                call.resolve(result)
+            } catch (e: Exception) {
+                call.reject("Failed to export file: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * 大容量バイナリ向けチャンク分割エクスポートセッションを開始する。
+     */
+    @PluginMethod
+    fun beginFileExport(call: PluginCall) {
+        val filename = call.getString("filename")
+        val mimeType = call.getString("mimeType") ?: "application/octet-stream"
+
+        if (filename.isNullOrBlank()) {
+            call.reject("filename is required")
+            return
+        }
+        val hostActivity = activity
+        if (hostActivity == null) {
+            call.reject("Activity is not available")
+            return
+        }
+
+        hostActivity.lifecycleScope.launch {
+            try {
+                val sessionId = withContext(Dispatchers.IO) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val resolver = context.contentResolver
+                        val contentValues = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                            ?: throw IllegalStateException("Failed to create download entry")
+                        val stream = try {
+                            resolver.openOutputStream(insertedUri)
+                                ?: throw IllegalStateException("Failed to open output stream")
+                        } catch (e: Exception) {
+                            runCatching { resolver.delete(insertedUri, null, null) }
+                            throw e
+                        }
+
+                        exportSessionManager.beginSession(
+                            filename = filename,
+                            mimeType = mimeType,
+                            rawOutputStream = stream,
+                            onCommit = {
+                                val doneValues = ContentValues().apply {
+                                    put(MediaStore.Downloads.IS_PENDING, 0)
+                                }
+                                resolver.update(insertedUri, doneValues, null, null)
+                                insertedUri.toString()
+                            },
+                            onAbort = {
+                                runCatching { resolver.delete(insertedUri, null, null) }
+                            },
+                        )
+                    } else {
+                        val cacheFile = File(context.cacheDir, filename)
+                        val stream = try {
+                            cacheFile.outputStream()
+                        } catch (e: Exception) {
+                            runCatching { cacheFile.delete() }
+                            throw e
+                        }
+
+                        exportSessionManager.beginSession(
+                            filename = filename,
+                            mimeType = mimeType,
+                            rawOutputStream = stream,
+                            onCommit = {
+                                launchShareSheet(cacheFile, filename, mimeType)
+                            },
+                            onAbort = {
+                                runCatching { cacheFile.delete() }
+                            },
+                        )
+                    }
+                }
+
+                val result = JSObject()
+                result.put("sessionId", sessionId)
+                call.resolve(result)
+            } catch (e: Exception) {
+                call.reject("Failed to begin file export: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * チャンク分割エクスポートセッションへ Base64 チャンク（512 KiB 目安）を書き込む。
+     */
+    @PluginMethod
+    fun writeFileExportChunk(call: PluginCall) {
+        val sessionId = call.getString("sessionId")
+        val chunkBase64 = call.getString("chunkBase64")
+        if (sessionId.isNullOrBlank() || chunkBase64 == null) {
+            call.reject("sessionId and chunkBase64 are required")
+            return
+        }
+        val hostActivity = activity
+        if (hostActivity == null) {
+            call.reject("Activity is not available")
+            return
+        }
+
+        hostActivity.lifecycleScope.launch {
+            try {
+                val bytesWritten = withContext(Dispatchers.IO) {
+                    exportSessionManager.writeChunkBase64(sessionId, chunkBase64)
+                }
+                val result = JSObject()
+                result.put("bytesWritten", bytesWritten)
+                call.resolve(result)
+            } catch (e: Exception) {
+                withContext(Dispatchers.IO) {
+                    exportSessionManager.abortSession(sessionId)
+                }
+                call.reject("Failed to write export chunk: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * チャンク分割エクスポートセッションを確定し、保存完了または共有シート起動を行う。
+     */
+    @PluginMethod
+    fun finishFileExport(call: PluginCall) {
+        val sessionId = call.getString("sessionId")
+        if (sessionId.isNullOrBlank()) {
+            call.reject("sessionId is required")
+            return
+        }
+        val hostActivity = activity
+        if (hostActivity == null) {
+            call.reject("Activity is not available")
+            return
+        }
+
+        hostActivity.lifecycleScope.launch {
+            try {
+                val (uri, bytesWritten) = withContext(Dispatchers.IO) {
+                    exportSessionManager.finishSession(sessionId)
+                }
+                val result = JSObject()
+                result.put("saved", true)
+                result.put("uri", uri)
+                result.put("bytesWritten", bytesWritten)
+                call.resolve(result)
+            } catch (e: Exception) {
+                call.reject("Failed to finish file export: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * チャンク分割エクスポートセッションを中断し、IS_PENDING エントリまたは一時ファイルを削除する。
+     */
+    @PluginMethod
+    fun abortFileExport(call: PluginCall) {
+        val sessionId = call.getString("sessionId")
+        if (sessionId.isNullOrBlank()) {
+            call.reject("sessionId is required")
+            return
+        }
+        val hostActivity = activity
+        if (hostActivity == null) {
+            exportSessionManager.abortSession(sessionId)
+            val result = JSObject()
+            result.put("aborted", true)
+            call.resolve(result)
+            return
+        }
+
+        hostActivity.lifecycleScope.launch {
+            val aborted = withContext(Dispatchers.IO) {
+                exportSessionManager.abortSession(sessionId)
+            }
+            val result = JSObject()
+            result.put("aborted", aborted)
+            call.resolve(result)
+        }
+    }
+
+    private fun launchShareSheet(cacheFile: File, filename: String, mimeType: String): String {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            cacheFile
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, filename).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+        return uri.toString()
     }
 
     private fun getClientOrNull(): HealthConnectClient? {

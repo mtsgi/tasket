@@ -175,6 +175,15 @@ export interface HealthConnectWriteResult {
 export interface NativeFileExportResult {
   saved: boolean
   uri?: string
+  bytesWritten?: number
+}
+
+export interface NativeFileExportSessionResult {
+  sessionId: string
+}
+
+export interface NativeFileExportChunkResult {
+  bytesWritten: number
 }
 
 /**
@@ -189,6 +198,10 @@ export interface HealthConnectPluginInterface {
   readDateRangeData(options: { startDate: string, endDate: string }): Promise<HealthConnectDateRangeResult>
   writeDailyData(options: { date: string, data: HealthConnectWritePayload }): Promise<HealthConnectWriteResult>
   exportFile(options: { filename: string, content: string, mimeType: string }): Promise<NativeFileExportResult>
+  beginFileExport(options: { filename: string, mimeType: string }): Promise<NativeFileExportSessionResult>
+  writeFileExportChunk(options: { sessionId: string, chunkBase64: string }): Promise<NativeFileExportChunkResult>
+  finishFileExport(options: { sessionId: string }): Promise<NativeFileExportResult>
+  abortFileExport(options: { sessionId: string }): Promise<{ aborted: boolean }>
 }
 
 const HealthConnectNativePlugin = registerPlugin<HealthConnectPluginInterface>('HealthConnect')
@@ -337,7 +350,7 @@ export async function writeHealthConnectDailyData(
 }
 
 /**
- * Androidネイティブ環境でのファイル保存/共有を実行
+ * Androidネイティブ環境でのファイル保存/共有を実行（小規模テキスト用）
  */
 export async function exportFileOnAndroid(
   filename: string,
@@ -349,6 +362,151 @@ export async function exportFileOnAndroid(
   }
   const result = await HealthConnectNativePlugin.exportFile({ filename, content, mimeType })
   return result.saved
+}
+
+const ANDROID_EXPORT_CHUNK_BYTES = 512 * 1024
+
+/**
+ * Uint8Array をスタックオーバーフローを起こさずに Base64 文字列へ変換する
+ */
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return ''
+  const sliceSize = 0x8000
+  const parts: string[] = []
+  for (let i = 0; i < bytes.byteLength; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(i + sliceSize, bytes.byteLength))
+    parts.push(String.fromCharCode(...slice))
+  }
+  return btoa(parts.join(''))
+}
+
+/**
+ * Androidネイティブ環境での大容量・バイナリストリームのチャンク分割保存/共有を実行する。
+ * Capacitor Bridge への巨大文字列転送を避けるため 512 KiB 単位で逐次送信し、
+ * エラーまたはキャンセル時は必ず abortFileExport を呼んで一時ファイル／IS_PENDING エントリを削除する。
+ */
+export async function exportStreamOnAndroid(
+  filename: string,
+  mimeType: string,
+  stream: ReadableStream<Uint8Array>,
+  options: {
+    totalBytes?: number
+    chunkBytes?: number
+    signal?: AbortSignal
+    onProgress?: (progress: {
+      stage: 'saving'
+      indeterminate: boolean
+      percent?: number
+      bytesProcessed: number
+      totalBytes?: number
+    }) => void
+    plugin?: Pick<HealthConnectPluginInterface, 'beginFileExport' | 'writeFileExportChunk' | 'finishFileExport' | 'abortFileExport'>
+  } = {},
+): Promise<{ saved: boolean, uri?: string, bytesWritten: number }> {
+  const plugin = options.plugin ?? HealthConnectNativePlugin
+  if (!options.plugin && !isAndroidNativeApp()) {
+    return { saved: false, bytesWritten: 0 }
+  }
+
+  const chunkBytes = options.chunkBytes ?? ANDROID_EXPORT_CHUNK_BYTES
+  const { signal, totalBytes, onProgress } = options
+
+  if (signal?.aborted) {
+    await stream.cancel().catch(() => {})
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const { sessionId } = await plugin.beginFileExport({ filename, mimeType })
+  const reader = stream.getReader()
+  let pending: Uint8Array[] = []
+  let pendingSize = 0
+  let bytesWritten = 0
+  let committed = false
+
+  const flushPending = async () => {
+    if (pendingSize === 0) return
+    const merged = new Uint8Array(pendingSize)
+    let offset = 0
+    for (const part of pending) {
+      merged.set(part, offset)
+      offset += part.byteLength
+    }
+    pending = []
+    pendingSize = 0
+
+    const chunkBase64 = uint8ArrayToBase64(merged)
+    const res = await plugin.writeFileExportChunk({ sessionId, chunkBase64 })
+    bytesWritten = res.bytesWritten
+    onProgress?.(
+      totalBytes && totalBytes > 0
+        ? {
+            stage: 'saving',
+            indeterminate: false,
+            percent: Math.min(100, Math.round((bytesWritten / totalBytes) * 100)),
+            bytesProcessed: bytesWritten,
+            totalBytes,
+          }
+        : {
+            stage: 'saving',
+            indeterminate: true,
+            bytesProcessed: bytesWritten,
+          },
+    )
+  }
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value && value.byteLength > 0) {
+        let offset = 0
+        while (offset < value.byteLength) {
+          const remainingCapacity = chunkBytes - pendingSize
+          const take = Math.min(remainingCapacity, value.byteLength - offset)
+          pending.push(value.subarray(offset, offset + take))
+          pendingSize += take
+          offset += take
+          if (pendingSize >= chunkBytes) {
+            if (signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError')
+            }
+            await flushPending()
+          }
+        }
+      }
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    await flushPending()
+
+    // 最終チャンク送信中にキャンセルされた場合、保存確定（finishFileExport）前に中断してクリーンアップする
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    const finished = await plugin.finishFileExport({ sessionId })
+    committed = true
+    return {
+      saved: finished.saved,
+      uri: finished.uri,
+      bytesWritten: finished.bytesWritten ?? bytesWritten,
+    }
+  }
+  catch (error) {
+    await reader.cancel().catch(() => {})
+    if (!committed) {
+      await plugin.abortFileExport({ sessionId }).catch(() => {})
+    }
+    throw error
+  }
+  finally {
+    reader.releaseLock()
+  }
 }
 
 function isAdditiveMetric(field: HealthConnectScalarMetricKey): field is HealthConnectAdditiveMetricKey {

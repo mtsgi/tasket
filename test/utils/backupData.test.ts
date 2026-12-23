@@ -141,4 +141,102 @@ describe('JSONとクラウド共通のバックアップ形式', () => {
     expect(await getAllPresets()).toEqual([preset])
     expect(await getExpenseCategories()).toEqual(defaultExpenseCategories)
   })
+
+  it('単一TXカーソル読み出しが写真・全9ストアで createBackupData と完全一致する（背景画像Fileの既存制約を除く）', async () => {
+    const photo = `data:image/jpeg;base64,${'ABCDEFGH'.repeat(50)}`
+    await addItem({
+      ...item,
+      id: 'photo-item',
+      mealLog: { calories: 500, photo, memo: 'メモ🍱' },
+      photos: [photo],
+    })
+    await addPreset(preset)
+
+    const { createBackupSnapshotBlobParts } = await import('~/utils/backupData')
+    const { decodeBackupBlob, encodeBackupPartsToBlob } = await import('~/utils/backupCodec')
+
+    const baseline = await createBackupData()
+    const snapshot = await createBackupSnapshotBlobParts({ chunkBytes: 128 })
+    const encoded = await encodeBackupPartsToBlob(
+      snapshot.blobParts,
+      { uncompressedBytes: snapshot.uncompressedBytes, itemCount: snapshot.itemCount },
+      { format: 'gzip' },
+    )
+    const decoded = await decodeBackupBlob(encoded.blob)
+    const parsed = decoded.data as BackupData
+
+    expect(parsed.version).toBe(10)
+    expect(parsed.items).toEqual(baseline.items)
+    expect(parsed.presets).toEqual(baseline.presets)
+    expect(parsed.expenseCategories).toEqual(baseline.expenseCategories)
+    expect(parsed.routines).toEqual(baseline.routines)
+    expect(parsed.routineLogs).toEqual(baseline.routineLogs)
+    expect(parsed.dayTitles).toEqual(baseline.dayTitles)
+    expect(parsed.appSettings).toEqual(baseline.appSettings)
+    expect(parsed.healthData).toEqual(baseline.healthData)
+    expect(parsed.dailyActivities).toEqual(baseline.dailyActivities)
+  })
+
+  it('バックアップ読み出し中に並行してアイテム追加・編集・削除・カテゴリ変更が発生しても時点整合性を保つ', async () => {
+    const itemA = createExpenseItem({ id: 'snap-a', title: 'A-initial', categoryId: food, scheduled_at: date, created_at: date })
+    const itemB = createExpenseItem({ id: 'snap-b', title: 'B-initial', categoryId: food, scheduled_at: date, created_at: date })
+    const itemC = createExpenseItem({ id: 'snap-c', title: 'C-initial', categoryId: other, scheduled_at: date, created_at: date })
+    await addItem(itemA)
+    await addItem(itemB)
+    await addItem(itemC)
+
+    const { createBackupSnapshotBlobParts } = await import('~/utils/backupData')
+    const { decodeBackupBlob, encodeBackupPartsToBlob } = await import('~/utils/backupCodec')
+    const { deleteItem, updateItem } = await import('~/utils/db')
+
+    // 単一 readonly トランザクション開始と同時に、別操作（別タブ相当）から追加・編集・削除・カテゴリ変更を並行実行
+    const snapshotPromise = createBackupSnapshotBlobParts({ chunkBytes: 256 })
+    const concurrentMutations = Promise.all([
+      updateItem('snap-a', { title: 'A-mutated', categoryId: other }),
+      deleteItem('snap-b'),
+      addItem(createExpenseItem({ id: 'snap-d', title: 'D-added', categoryId: food, scheduled_at: date, created_at: date })),
+      saveExpenseCategory(food, { name: '食費-変更後', color: '#112233', icon: 'mdi:food', defaultName: undefined }, false),
+    ])
+
+    const [snapshot] = await Promise.all([snapshotPromise, concurrentMutations])
+    const encoded = await encodeBackupPartsToBlob(
+      snapshot.blobParts,
+      { uncompressedBytes: snapshot.uncompressedBytes, itemCount: snapshot.itemCount },
+      { format: 'json' },
+    )
+    const decoded = (await decodeBackupBlob(encoded.blob)).data as BackupData
+
+    // 開始時点のスナップショット（A/B/C が初期状態で揃い、D は含まれず、カテゴリも変更前）として一貫し、
+    // 検証にも必ず合格すること
+    expect(() => prepareBackupData(decoded)).not.toThrow()
+    expect(decoded.items.map(r => r.id).sort()).toEqual(['snap-a', 'snap-b', 'snap-c'])
+    expect(decoded.items.find(r => r.id === 'snap-a')?.title).toBe('A-initial')
+    expect(decoded.expenseCategories?.find(c => c.id === food)?.name).toBe('食費')
+  })
+
+  it('エクスポート時の上限判定にヘッダー・区切り文字・全9ストアのUTF-8バイト数を含める', async () => {
+    await addItem(createExpenseItem({ id: 'limit-item', title: 'テスト日本語', categoryId: food, scheduled_at: date, created_at: date }))
+    await addPreset(preset)
+
+    const { createBackupSnapshotBlobParts } = await import('~/utils/backupData')
+    const { BackupCodecError } = await import('~/utils/backupCodec')
+
+    const exact = await createBackupSnapshotBlobParts()
+    const totalBlobSize = exact.blobParts.reduce((sum, p) => sum + (p?.size ?? 0), 0)
+    // 計測した uncompressedBytes が実際の全9ストア UTF-8 合計バイト長と厳密一致する
+    expect(exact.uncompressedBytes).toBe(totalBlobSize)
+
+    // ちょうど1バイト足りない上限（全9ストア結合後に超過するケース）でも確実に拒否する
+    await expect(
+      createBackupSnapshotBlobParts({ maxUncompressedBytes: exact.uncompressedBytes - 1 }),
+    ).rejects.toBeInstanceOf(BackupCodecError)
+  })
+
+  it('applyBackupData は DB 反映直前に AbortSignal が中断済みなら一切書き込まない', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const backup = prepareBackupData(fixture())
+    await expect(applyBackupData(backup, 'replace', [], { signal: controller.signal })).rejects.toThrow()
+    expect(await getAllItems()).toEqual([])
+  })
 })
