@@ -6,13 +6,14 @@
  * - 未完了（手動実行日時あり）の予定解除では暗黙消去を行わず明示確認を必須化
  * - 食事ログ付き TODO の予定解除はブロックし、暗黙に削除しない
  */
-import type { Item, TodoScheduleIntent } from '~/types/item'
+import type { ExecutedAtClearConfirmation, Item, TodoScheduleIntent } from '~/types/item'
 import { useItemsStore } from '~/stores/items'
 import { useSettingsStore } from '~/stores/settings'
 import { useEffectiveToday } from '~/composables/useEffectiveToday'
 import { formatDate, formatDateTime, formatDisplayDate, formatTime, getEffectiveDateForTime } from '~/utils/dateHelpers'
 import {
   buildScheduledDateTimeExplicit,
+  createExecutedAtClearConfirmation,
   hasMealLog,
   ItemScheduleError,
   ItemScheduleTransitionError,
@@ -41,6 +42,7 @@ const selectedTime = ref('12:00')
 const completedDate = ref('')
 const completedTime = ref('')
 const existingExecutedAtLabel = ref('')
+const pendingClearConfirmation = ref<ExecutedAtClearConfirmation | null>(null)
 const errorMessage = ref('')
 const isSubmitting = ref(false)
 
@@ -65,6 +67,7 @@ watch(() => props.show, (open) => {
   if (!open) return
   activePanel.value = 'menu'
   errorMessage.value = ''
+  pendingClearConfirmation.value = null
   const target = currentItem.value
   if (target.schedule_mode === 'date') {
     selectedDate.value = target.scheduled_date
@@ -108,15 +111,31 @@ async function executeTransition(intent: TodoScheduleIntent) {
   catch (error) {
     if (error instanceof ItemScheduleTransitionError) {
       if (error.code === 'NEEDS_COMPLETED_AT') {
+        pendingClearConfirmation.value = null
         prefillCompletedAt(error.suggestedExecutedAt ?? new Date())
         activePanel.value = 'confirm-completed-at'
+        errorMessage.value = t(error.i18nKey)
         return
       }
       if (error.code === 'NEEDS_CLEAR_EXECUTED_AT_CONFIRMATION') {
-        existingExecutedAtLabel.value = error.existingExecutedAt
-          ? formatDateTime(error.existingExecutedAt)
-          : ''
+        const latest = error.latestItem ?? currentItem.value
+        const targetExecutedAt = error.existingExecutedAt ?? latest.executed_at
+        if (targetExecutedAt) {
+          existingExecutedAtLabel.value = formatDateTime(targetExecutedAt)
+          pendingClearConfirmation.value = createExecutedAtClearConfirmation(targetExecutedAt, latest.is_completed)
+        }
+        else {
+          existingExecutedAtLabel.value = ''
+          pendingClearConfirmation.value = null
+        }
         activePanel.value = 'confirm-clear-executed'
+        errorMessage.value = t(error.i18nKey)
+        return
+      }
+      if (error.code === 'CONCURRENT_STATE_CHANGED') {
+        pendingClearConfirmation.value = null
+        activePanel.value = 'menu'
+        errorMessage.value = t(error.i18nKey)
         return
       }
       errorMessage.value = t(error.i18nKey)
@@ -160,12 +179,17 @@ async function handleClearScheduleRequest() {
     return
   }
   if (plan.status === 'needs_completed_at') {
+    pendingClearConfirmation.value = null
     prefillCompletedAt(plan.suggestedExecutedAt)
     activePanel.value = 'confirm-completed-at'
     return
   }
   if (plan.status === 'needs_clear_executed_at_confirmation') {
     existingExecutedAtLabel.value = formatDateTime(plan.existingExecutedAt)
+    pendingClearConfirmation.value = createExecutedAtClearConfirmation(
+      plan.existingExecutedAt,
+      plan.latestItem.is_completed,
+    )
     activePanel.value = 'confirm-clear-executed'
     return
   }
@@ -185,14 +209,19 @@ async function handleConfirmCompletedAtAndClear() {
 }
 
 async function handleConfirmClearExecutedAt() {
+  if (!pendingClearConfirmation.value) {
+    activePanel.value = 'menu'
+    return
+  }
   await executeTransition({
     schedule_mode: 'none',
-    confirmClearExecutedAt: true,
+    clearExecutedAtConfirmation: pendingClearConfirmation.value,
   })
 }
 
 function handleBackToMenu() {
   errorMessage.value = ''
+  pendingClearConfirmation.value = null
   activePanel.value = 'menu'
 }
 </script>

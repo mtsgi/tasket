@@ -7,6 +7,7 @@
  */
 import dayjs from 'dayjs'
 import type {
+  ExecutedAtClearConfirmation,
   Item,
   ItemEditPayload,
   ItemType,
@@ -49,6 +50,8 @@ export type ScheduleTransitionConflictCode
   = | 'ITEM_NOT_FOUND'
     | 'NON_TODO_REQUIRES_DATETIME'
     | 'MEAL_LOG_REQUIRES_DATE'
+    | 'UNSCHEDULED_PENDING_FORBIDS_EXECUTED_AT'
+    | 'CONCURRENT_STATE_CHANGED'
     | 'NEEDS_COMPLETED_AT'
     | 'NEEDS_CLEAR_EXECUTED_AT_CONFIRMATION'
 
@@ -78,7 +81,16 @@ export class ItemScheduleTransitionError extends Error {
 
 export type ScheduleTransitionPlan
   = | { status: 'ready', nextItem: Item }
-    | { status: 'blocked', code: 'NON_TODO_REQUIRES_DATETIME' | 'MEAL_LOG_REQUIRES_DATE', i18nKey: string, latestItem: Item }
+    | {
+      status: 'blocked'
+      code:
+        | 'NON_TODO_REQUIRES_DATETIME'
+        | 'MEAL_LOG_REQUIRES_DATE'
+        | 'UNSCHEDULED_PENDING_FORBIDS_EXECUTED_AT'
+        | 'CONCURRENT_STATE_CHANGED'
+      i18nKey: string
+      latestItem: Item
+    }
     | { status: 'needs_completed_at', latestItem: Item, suggestedExecutedAt: Date, i18nKey: string }
     | { status: 'needs_clear_executed_at_confirmation', latestItem: Item, existingExecutedAt: Date, i18nKey: string }
 
@@ -220,11 +232,72 @@ export function validatePresetSchedule(candidate: unknown): Preset {
   return candidate as Preset
 }
 
+/** 未完了 TODO の実績日時クリア確認スナップショットを生成する */
+export function createExecutedAtClearConfirmation(
+  executedAt: Date,
+  isCompleted: boolean,
+): ExecutedAtClearConfirmation {
+  return {
+    executedAtMs: executedAt.getTime(),
+    isCompleted,
+  }
+}
+
 /**
- * TODO カード簡易メニュー等からの予定状態遷移を評価する（純粋関数）。
- * - 完了済み＋既存 executed_at あり → 維持して解除
+ * 未完了 TODO を日時なしへ変更する際の実績日時クリア確認を最新レコードに対して検証する。
+ * - 確認時点の完了状態または実績日時（ミリ秒精度）が最新レコードと一致しない場合は削除せず再確認・競合を返す。
+ */
+function evaluatePendingClearConfirmation(
+  latestItem: Item,
+  confirmation: ExecutedAtClearConfirmation | undefined,
+  pendingDraftExecutedAt: Date | null,
+): ScheduleTransitionPlan | null {
+  if (confirmation) {
+    if (latestItem.is_completed !== confirmation.isCompleted || latestItem.executed_at === null) {
+      return {
+        status: 'blocked',
+        code: 'CONCURRENT_STATE_CHANGED',
+        i18nKey: '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください',
+        latestItem,
+      }
+    }
+    if (latestItem.executed_at.getTime() !== confirmation.executedAtMs) {
+      return {
+        status: 'needs_clear_executed_at_confirmation',
+        latestItem,
+        existingExecutedAt: new Date(latestItem.executed_at.getTime()),
+        i18nKey: '他のタブで実行日時が変更されたため、最新の実行日時を確認して再度承認してください',
+      }
+    }
+    return null
+  }
+
+  if (latestItem.executed_at !== null) {
+    return {
+      status: 'needs_clear_executed_at_confirmation',
+      latestItem,
+      existingExecutedAt: new Date(latestItem.executed_at.getTime()),
+      i18nKey: '日時なしに変更すると、設定済みの実行日時がクリアされます。続行しますか？',
+    }
+  }
+
+  if (pendingDraftExecutedAt !== null) {
+    return {
+      status: 'needs_clear_executed_at_confirmation',
+      latestItem,
+      existingExecutedAt: new Date(pendingDraftExecutedAt.getTime()),
+      i18nKey: '日時なしに変更すると、設定済みの実行日時がクリアされます。続行しますか？',
+    }
+  }
+
+  return null
+}
+
+/**
+ * TODO 予定状態の遷移計画を最新レコードに対して評価する（純粋関数）。
+ * - 完了済み＋既存 executed_at あり → 秒・ミリ秒まで維持して解除
  * - 完了済み＋既存 executed_at なし → 自動補完せず needs_completed_at を返却
- * - 未完了＋手動 executed_at あり → 暗黙消去せず needs_clear_executed_at_confirmation を返却
+ * - 未完了＋手動 executed_at あり → 確認スナップショット一致時のみクリア、不一致・未確認は再確認を要求
  * - 食事ログあり → none 変更を blocked で拒否（暗黙削除しない）
  */
 export function planScheduleTransition(
@@ -247,6 +320,18 @@ export function planScheduleTransition(
         status: 'blocked',
         code: 'MEAL_LOG_REQUIRES_DATE',
         i18nKey: '食事ログ付きTODOは予定を解除できません。先に食事ログを削除してください',
+        latestItem: currentItem,
+      }
+    }
+
+    if (
+      intent.clearExecutedAtConfirmation
+      && currentItem.is_completed !== intent.clearExecutedAtConfirmation.isCompleted
+    ) {
+      return {
+        status: 'blocked',
+        code: 'CONCURRENT_STATE_CHANGED',
+        i18nKey: '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください',
         latestItem: currentItem,
       }
     }
@@ -274,15 +359,13 @@ export function planScheduleTransition(
       return { status: 'ready', nextItem }
     }
 
-    // 未完了 TODO
-    if (currentItem.executed_at !== null && !intent.confirmClearExecutedAt) {
-      return {
-        status: 'needs_clear_executed_at_confirmation',
-        latestItem: currentItem,
-        existingExecutedAt: new Date(currentItem.executed_at.getTime()),
-        i18nKey: '日時なしに変更すると、設定済みの実行日時がクリアされます。続行しますか？',
-      }
-    }
+    // 未完了 TODO: 確認スナップショット（実績日時・完了状態）を最新レコードと照合
+    const pendingCheck = evaluatePendingClearConfirmation(
+      currentItem,
+      intent.clearExecutedAtConfirmation,
+      null,
+    )
+    if (pendingCheck) return pendingCheck
 
     const nextItem: Item = validateItemSchedule({
       ...currentItem,
@@ -324,15 +407,54 @@ export function planScheduleTransition(
 }
 
 /**
- * 編集モーダルからの保存を最新レコード（IndexedDB）に対して評価する（純粋関数）。
- * planScheduleTransition と同一のルールを適用し、別タブによる完了状態等の変化を保護する。
+ * 編集モーダルからの部分更新パッチを最新レコード（IndexedDB）に対して評価する（純粋関数）。
+ * - 未変更フィールドは最新レコードの値をそのまま保持し、別タブの並行更新を上書きしない。
+ * - 実績日時を明示編集していない場合は秒・ミリ秒まで元の値を保持する。
+ * - planScheduleTransition と同一の遷移・削除確認・競合再検証ルールを適用する。
  */
 export function applyItemEditTransition(
   latestItem: Item,
   payload: ItemEditPayload,
   now: Date = new Date(),
 ): ScheduleTransitionPlan {
-  if (payload.type !== 'todo' && payload.schedule_mode !== 'datetime') {
+  const nextType = payload.type ?? latestItem.type
+  const nextTitle = payload.title !== undefined ? payload.title : latestItem.title
+  const nextAmount = nextType === 'todo'
+    ? 0
+    : (payload.amount !== undefined ? payload.amount : latestItem.amount)
+  const nextNotes = payload.notes !== undefined ? payload.notes : latestItem.notes
+  const nextIsImportant = nextType === 'todo'
+    ? (payload.is_important !== undefined ? payload.is_important : latestItem.is_important)
+    : false
+
+  const nextScheduleMode: ScheduleMode = payload.schedule
+    ? payload.schedule.schedule_mode
+    : latestItem.schedule_mode
+  const nextScheduledAt: Date | null = payload.schedule
+    ? (payload.schedule.schedule_mode === 'datetime'
+        ? new Date(payload.schedule.scheduled_at.getTime())
+        : null)
+    : (latestItem.schedule_mode === 'datetime'
+        ? new Date(latestItem.scheduled_at.getTime())
+        : null)
+  const nextScheduledDate: string | null = payload.schedule
+    ? (payload.schedule.schedule_mode === 'date' ? payload.schedule.scheduled_date : null)
+    : (latestItem.schedule_mode === 'date' ? latestItem.scheduled_date : null)
+
+  const nextMealLog = nextType === 'income'
+    ? undefined
+    : (payload.hasMealLogChange ? payload.mealLog : latestItem.mealLog)
+
+  const nextPhotos = payload.hasPhotosChange
+    ? (payload.photos && payload.photos.length > 0 ? [...payload.photos] : undefined)
+    : (latestItem.photos && latestItem.photos.length > 0 ? [...latestItem.photos] : undefined)
+
+  const nextCategoryId = nextType === 'expense'
+    ? (payload.hasCategoryChange ? payload.categoryId : latestItem.categoryId)
+    : undefined
+
+  // 最新レコードと部分更新のマージ結果に対して種別・予定・食事ログの制約を再検証
+  if (nextType !== 'todo' && nextScheduleMode !== 'datetime') {
     return {
       status: 'blocked',
       code: 'NON_TODO_REQUIRES_DATETIME',
@@ -341,21 +463,35 @@ export function applyItemEditTransition(
     }
   }
 
-  if (payload.mealLog !== undefined && payload.schedule_mode === 'none') {
+  if (hasMealLog({ mealLog: nextMealLog }) && nextScheduleMode === 'none') {
     return {
       status: 'blocked',
       code: 'MEAL_LOG_REQUIRES_DATE',
-      i18nKey: '食事ログ付きTODOには日付の指定が必要です',
+      i18nKey: '食事ログ付きTODOは予定を解除できません。先に食事ログを削除してください',
       latestItem,
     }
   }
 
-  let nextExecutedAt: Date | null = payload.executed_at ? new Date(payload.executed_at.getTime()) : null
+  // 実績日時: 明示編集されていない場合は最新レコードの秒・ミリ秒をそのまま保持する
+  let nextExecutedAt: Date | null = payload.hasExecutedAtChange
+    ? (payload.executed_at ? new Date(payload.executed_at.getTime()) : null)
+    : (latestItem.executed_at ? new Date(latestItem.executed_at.getTime()) : null)
 
-  if (payload.schedule_mode === 'none') {
+  if (nextScheduleMode === 'none') {
+    if (
+      payload.clearExecutedAtConfirmation
+      && latestItem.is_completed !== payload.clearExecutedAtConfirmation.isCompleted
+    ) {
+      return {
+        status: 'blocked',
+        code: 'CONCURRENT_STATE_CHANGED',
+        i18nKey: '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください',
+        latestItem,
+      }
+    }
+
     if (latestItem.is_completed) {
-      const resolvedCompletedAt = nextExecutedAt ?? latestItem.executed_at
-      if (!resolvedCompletedAt || !isValidDateInstance(resolvedCompletedAt)) {
+      if (!nextExecutedAt || !isValidDateInstance(nextExecutedAt)) {
         return {
           status: 'needs_completed_at',
           latestItem,
@@ -363,41 +499,43 @@ export function applyItemEditTransition(
           i18nKey: '完了済みTODOの予定を解除するには完了日時を指定してください',
         }
       }
-      nextExecutedAt = new Date(resolvedCompletedAt.getTime())
+      nextExecutedAt = new Date(nextExecutedAt.getTime())
     }
     else {
-      const existingExecutedAt = nextExecutedAt ?? latestItem.executed_at
-      if (existingExecutedAt !== null && !payload.confirmClearExecutedAt) {
+      // 既に日時なし未完了となっているレコードへ実行日時を設定しようとする並行競合を拒否
+      if (payload.schedule === undefined && latestItem.schedule_mode === 'none' && payload.hasExecutedAtChange && nextExecutedAt !== null) {
         return {
-          status: 'needs_clear_executed_at_confirmation',
+          status: 'blocked',
+          code: 'UNSCHEDULED_PENDING_FORBIDS_EXECUTED_AT',
+          i18nKey: '未完了の日時なしTODOに実行日時は設定できません',
           latestItem,
-          existingExecutedAt: new Date(existingExecutedAt.getTime()),
-          i18nKey: '日時なしに変更すると、設定済みの実行日時がクリアされます。続行しますか？',
         }
       }
+
+      const pendingCheck = evaluatePendingClearConfirmation(
+        latestItem,
+        payload.clearExecutedAtConfirmation,
+        payload.hasExecutedAtChange ? nextExecutedAt : null,
+      )
+      if (pendingCheck) return pendingCheck
+
       nextExecutedAt = null
     }
   }
 
-  const nextCategoryId = payload.type === 'expense'
-    ? (payload.hasCategoryChange ? payload.categoryId : latestItem.categoryId)
-    : undefined
-
   const candidate: Record<string, unknown> = {
     ...latestItem,
-    title: payload.title,
-    amount: payload.type === 'todo' ? 0 : payload.amount,
-    type: payload.type,
-    schedule_mode: payload.schedule_mode,
-    scheduled_at: payload.schedule_mode === 'datetime' && payload.scheduled_at
-      ? new Date(payload.scheduled_at.getTime())
-      : null,
-    scheduled_date: payload.schedule_mode === 'date' ? payload.scheduled_date : null,
+    title: nextTitle,
+    amount: nextAmount,
+    type: nextType,
+    schedule_mode: nextScheduleMode,
+    scheduled_at: nextScheduledAt,
+    scheduled_date: nextScheduledDate,
     executed_at: nextExecutedAt,
-    notes: payload.notes,
-    mealLog: payload.type === 'income' || payload.schedule_mode === 'none' ? undefined : payload.mealLog,
-    photos: payload.photos && payload.photos.length > 0 ? payload.photos : undefined,
-    is_important: payload.type === 'todo' ? payload.is_important : false,
+    notes: nextNotes,
+    mealLog: nextScheduleMode === 'none' ? undefined : nextMealLog,
+    photos: nextPhotos,
+    is_important: nextIsImportant,
   }
 
   if (nextCategoryId) {

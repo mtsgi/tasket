@@ -138,14 +138,22 @@ export interface ItemUpdateChanges {
   photos?: string[] | undefined
 }
 
+/** 未完了 TODO の実績日時クリア確認スナップショット（確認時点の実績日時と完了状態を保持） */
+export interface ExecutedAtClearConfirmation {
+  /** 確認時点で提示・承認された実績日時のエポックミリ秒 */
+  executedAtMs: number
+  /** 確認時点の完了状態（未完了のまま変わっていないことを検証） */
+  isCompleted: boolean
+}
+
 /** TODO カード簡易メニュー等からの予定状態遷移インテント */
 export type TodoScheduleIntent
   = | {
     schedule_mode: 'none'
     /** 完了済みかつ既存 executed_at が null の場合に利用者が明示確定した完了日時 */
     completedAt?: Date
-    /** 未完了かつ既存 executed_at が非 null の場合に利用者が明示承認したクリア確認 */
-    confirmClearExecutedAt?: boolean
+    /** 未完了かつ既存 executed_at が非 null の場合に利用者が明示承認した削除確認スナップショット */
+    clearExecutedAtConfirmation?: ExecutedAtClearConfirmation
   }
   | {
     schedule_mode: 'date'
@@ -156,23 +164,34 @@ export type TodoScheduleIntent
     scheduled_at: Date
   }
 
-/** 編集モーダル保存用の入力型 */
+/** 編集モーダルからの予定部分更新パッチ */
+export type ItemSchedulePatch
+  = | { schedule_mode: 'none' }
+    | { schedule_mode: 'date', scheduled_date: string }
+    | { schedule_mode: 'datetime', scheduled_at: Date }
+
+/** 編集モーダル保存用の部分更新ペイロード（利用者が明示変更した項目のみを含む） */
 export interface ItemEditPayload {
-  title: string
-  amount: number
-  type: ItemType
-  schedule_mode: ScheduleMode
-  scheduled_at: Date | null
-  scheduled_date: string | null
+  title?: string
+  amount?: number
+  type?: ItemType
+  /** 予定モード・予定日付・予定日時を明示変更した場合のみ指定 */
+  schedule?: ItemSchedulePatch
   categoryId?: string
   hasCategoryChange?: boolean
-  executed_at: Date | null
-  /** 未完了 TODO の手動設定済み実行日時を日時なし変更時にクリアする明示確認 */
-  confirmClearExecutedAt?: boolean
-  notes: string
+  /** 実績日時を明示的に編集またはクリアした場合のみ指定（未編集時は省略し元の値・秒・ミリ秒を保持） */
+  executed_at?: Date | null
+  hasExecutedAtChange?: boolean
+  /** 未完了 TODO の実績日時を日時なし変更時にクリアする明示確認スナップショット */
+  clearExecutedAtConfirmation?: ExecutedAtClearConfirmation
+  notes?: string
+  /** 食事ログを明示的に追加・編集・削除した場合のみ指定（undefined = 明示削除） */
   mealLog?: MealLog
+  hasMealLogChange?: boolean
+  /** アルバム写真を明示的に追加・削除した場合のみ指定 */
   photos?: string[]
-  is_important: boolean
+  hasPhotosChange?: boolean
+  is_important?: boolean
 }
 
 /**

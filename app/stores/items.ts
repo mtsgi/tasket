@@ -486,7 +486,9 @@ export const useItemsStore = defineStore('items', {
     async updateItemWithEdit(id: string, payload: ItemEditPayload) {
       const normalizedPayload: ItemEditPayload = {
         ...payload,
-        photos: payload.photos ? toRaw(payload.photos) : undefined,
+        ...(payload.hasPhotosChange
+          ? { photos: payload.photos ? toRaw(payload.photos) : undefined }
+          : {}),
       }
       try {
         const updatedItem = await updateItemWithEditInDB(id, normalizedPayload)

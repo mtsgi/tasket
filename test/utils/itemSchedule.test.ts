@@ -8,6 +8,7 @@ import {
   ItemScheduleTransitionError,
   validateItemSchedule,
   validatePresetSchedule,
+  createExecutedAtClearConfirmation,
   planScheduleTransition,
   applyItemEditTransition,
   assertTransitionReady,
@@ -255,20 +256,45 @@ describe('itemSchedule ユーティリティ', () => {
       })
     })
 
-    it('未完了 TODO に手動設定された executed_at がある場合は予定解除時に明示確認を要求する', () => {
+    it('未完了 TODO に手動設定された executed_at がある場合は確認スナップショット一致時のみクリアし、不一致なら再確認・競合を返す', () => {
+      const firstExec = new Date(2026, 11, 12, 9, 0, 12, 345)
+      const secondExec = new Date(2026, 11, 12, 11, 30, 56, 789)
       const pendingWithExec = createDateOnlyTodo({
         id: 'pending-exec',
         is_completed: false,
-        executed_at: new Date('2026-12-12T09:00:00'),
+        executed_at: firstExec,
       })
 
       const confirmPlan = planScheduleTransition(pendingWithExec, { schedule_mode: 'none' })
       expect(confirmPlan.status).toBe('needs_clear_executed_at_confirmation')
       expect(() => assertTransitionReady(confirmPlan)).toThrow(ItemScheduleTransitionError)
 
-      const cleared = assertTransitionReady(planScheduleTransition(pendingWithExec, {
+      // 古いスナップショット（secondExec と異なる firstExec）でクリアしようとすると削除せず再確認を要求
+      const updatedPending = { ...pendingWithExec, executed_at: secondExec }
+      const stalePlan = planScheduleTransition(updatedPending, {
         schedule_mode: 'none',
-        confirmClearExecutedAt: true,
+        clearExecutedAtConfirmation: createExecutedAtClearConfirmation(firstExec, false),
+      })
+      expect(stalePlan.status).toBe('needs_clear_executed_at_confirmation')
+      if (stalePlan.status === 'needs_clear_executed_at_confirmation') {
+        expect(stalePlan.existingExecutedAt.getTime()).toBe(secondExec.getTime())
+      }
+
+      // 完了状態が並行で true に変わっていた場合は CONCURRENT_STATE_CHANGED で中断
+      const flippedCompleted = { ...pendingWithExec, is_completed: true }
+      const flippedPlan = planScheduleTransition(flippedCompleted, {
+        schedule_mode: 'none',
+        clearExecutedAtConfirmation: createExecutedAtClearConfirmation(firstExec, false),
+      })
+      expect(flippedPlan.status).toBe('blocked')
+      if (flippedPlan.status === 'blocked') {
+        expect(flippedPlan.code).toBe('CONCURRENT_STATE_CHANGED')
+      }
+
+      // 最新スナップショット（secondExec・未完了）が一致すればクリア成功
+      const cleared = assertTransitionReady(planScheduleTransition(updatedPending, {
+        schedule_mode: 'none',
+        clearExecutedAtConfirmation: createExecutedAtClearConfirmation(secondExec, false),
       }))
       expect(cleared).toMatchObject({
         id: 'pending-exec',
@@ -290,34 +316,24 @@ describe('itemSchedule ユーティリティ', () => {
       expect(dateOnlyMeal.mealLog?.calories).toBe(500)
     })
 
-    it('applyItemEditTransition は編集モーダルと簡易メニューで同一の遷移ルールを適用する', () => {
+    it('applyItemEditTransition は部分更新で未変更フィールドと実績日時の秒・ミリ秒を保持し、並行食事ログ追加時は日時なし変更を拒否する', () => {
       const completedNoExec = createDateOnlyTodo({ is_completed: true, executed_at: null })
       const plan = applyItemEditTransition(completedNoExec, {
         title: 'タイトル更新',
-        amount: 0,
-        type: 'todo',
-        is_completed: true,
-        is_important: true,
-        schedule_mode: 'none',
-        scheduled_at: null,
-        scheduled_date: null,
-        executed_at: null,
+        schedule: { schedule_mode: 'none' },
         notes: '備考更新',
+        is_important: true,
       })
       expect(plan.status).toBe('needs_completed_at')
 
       const explicitAt = new Date('2026-12-15T18:00:00')
       const ok = assertTransitionReady(applyItemEditTransition(completedNoExec, {
         title: 'タイトル更新',
-        amount: 0,
-        type: 'todo',
-        is_completed: true,
-        is_important: true,
-        schedule_mode: 'none',
-        scheduled_at: null,
-        scheduled_date: null,
+        schedule: { schedule_mode: 'none' },
+        hasExecutedAtChange: true,
         executed_at: explicitAt,
         notes: '備考更新',
+        is_important: true,
       }))
       expect(ok).toMatchObject({
         title: 'タイトル更新',
@@ -327,6 +343,40 @@ describe('itemSchedule ユーティリティ', () => {
         executed_at: explicitAt,
         notes: '備考更新',
       })
+
+      // タイトルのみの部分更新で写真・食事ログ・実績日時（秒・ミリ秒含む）・予定日を保持
+      const exactExec = new Date(2026, 11, 14, 15, 22, 33, 444)
+      const latestWithConcurrent = createDateOnlyTodo({
+        id: 'concurrent-1',
+        title: '旧タイトル',
+        scheduled_date: '2026-12-10',
+        executed_at: exactExec,
+        photos: ['data:image/png;base64,KEEP'],
+        mealLog: { calories: 600, memo: '並行追加' },
+        notes: '別タブ備考',
+        is_important: true,
+      })
+      const titleOnly = assertTransitionReady(applyItemEditTransition(latestWithConcurrent, {
+        title: '新タイトル',
+      }))
+      expect(titleOnly).toMatchObject({
+        title: '新タイトル',
+        scheduled_date: '2026-12-10',
+        photos: ['data:image/png;base64,KEEP'],
+        mealLog: { calories: 600, memo: '並行追加' },
+        notes: '別タブ備考',
+        is_important: true,
+      })
+      expect(titleOnly.executed_at?.getTime()).toBe(exactExec.getTime())
+
+      // 並行で食事ログが付いた最新レコードに対して schedule: none を送ると拒否される
+      const blockedByMeal = applyItemEditTransition(latestWithConcurrent, {
+        schedule: { schedule_mode: 'none' },
+      })
+      expect(blockedByMeal.status).toBe('blocked')
+      if (blockedByMeal.status === 'blocked') {
+        expect(blockedByMeal.code).toBe('MEAL_LOG_REQUIRES_DATE')
+      }
     })
   })
 

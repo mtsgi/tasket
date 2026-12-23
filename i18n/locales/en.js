@@ -1031,4 +1031,9 @@ export default {
   '時刻なしのプリセットに時刻が含まれています': 'Presets without a time must not include a time value',
   '予定の変更に失敗しました': 'Failed to update schedule',
   '対象のアイテムが見つかりません': 'Item not found',
+  '実行日（任意）': 'Execution date (optional)',
+  '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください':
+    'This item was updated in another tab. Please review the latest state and try again.',
+  '他のタブで実行日時が変更されたため、最新の実行日時を確認して再度承認してください':
+    'The execution timestamp was updated in another tab. Please review the latest timestamp and confirm again.',
 }

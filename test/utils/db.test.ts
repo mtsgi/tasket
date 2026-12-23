@@ -883,4 +883,110 @@ describe('IndexedDB 接続管理と v8 → v10 マイグレーション', () => 
       executed_at: null,
     })
   })
+
+  if (process.env.RUN_LARGE_MIGRATION_BENCH === '1') {
+    it('約 150MB（150件 × 約1MB写真）の v10 DB を v11 へ非破壊移行し、全件のデータ保持と処理時間を検証する', async () => {
+      const dbMod = await loadDBModule()
+      const ITEM_COUNT = 150
+      const CHUNK_1MB = 'A'.repeat(1024 * 1024 - 64)
+
+      const v10 = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(dbMod.DB_NAME, 10)
+        req.onupgradeneeded = () => {
+          const database = req.result
+          const itemsStore = database.createObjectStore('items', { keyPath: 'id' })
+          itemsStore.createIndex('by-scheduled-at', 'scheduled_at')
+          itemsStore.createIndex('by-type', 'type')
+          itemsStore.createIndex('by-is-completed', 'is_completed')
+          itemsStore.createIndex('by-is-important', 'is_important')
+          database.createObjectStore('dayTitles', { keyPath: 'id' }).createIndex('by-date', 'date')
+          database.createObjectStore('routines', { keyPath: 'id' }).createIndex('by-yearMonth', 'yearMonth')
+          const routineLogsStore = database.createObjectStore('routineLogs', { keyPath: 'id' })
+          routineLogsStore.createIndex('by-routineId', 'routineId')
+          routineLogsStore.createIndex('by-date', 'date')
+          database.createObjectStore('presets', { keyPath: 'id' }).createIndex('by-type', 'type')
+          database.createObjectStore('appSettings', { keyPath: 'id' })
+          database.createObjectStore('healthData', { keyPath: 'id' }).createIndex('by-date', 'date')
+          database.createObjectStore('cloudBackupConfigs', { keyPath: 'id' }).createIndex('by-provider', 'provider')
+          const backupHistoryStore = database.createObjectStore('backupHistory', { keyPath: 'id' })
+          backupHistoryStore.createIndex('by-configId', 'configId')
+          backupHistoryStore.createIndex('by-status', 'status')
+          database.createObjectStore('dailyActivities', { keyPath: 'date' })
+          database.createObjectStore('expenseCategories', { keyPath: 'id' }).createIndex('by-order', 'order')
+        }
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+      })
+
+      let totalPhotoBytes = 0
+      for (let batch = 0; batch < ITEM_COUNT; batch += 10) {
+        await new Promise<void>((resolve, reject) => {
+          const tx = v10.transaction(['items'], 'readwrite')
+          const store = tx.objectStore('items')
+          for (let i = batch; i < Math.min(batch + 10, ITEM_COUNT); i++) {
+            const tag = `PHOTO-${String(i).padStart(4, '0')}-`
+            const photo = `data:image/jpeg;base64,${tag}${CHUNK_1MB}`
+            totalPhotoBytes += photo.length
+            store.put({
+              id: `v10-large-${i}`,
+              title: `大容量写真タスク ${i}`,
+              amount: 0,
+              type: 'todo',
+              is_completed: i % 2 === 0,
+              is_important: i % 5 === 0,
+              scheduled_at: new Date(2026, 11, 1 + (i % 28), 10, i % 60, 0),
+              executed_at: i % 2 === 0 ? new Date(2026, 11, 1 + (i % 28), 11, i % 60, 30, 500) : null,
+              created_at: new Date(2026, 11, 1, 8, 0, 0),
+              notes: `メモ ${i}`,
+              photos: [photo],
+            })
+          }
+          tx.oncomplete = () => resolve()
+          tx.onerror = () => reject(tx.error)
+        })
+      }
+      v10.close()
+
+      const memBefore = process.memoryUsage()
+      const startMs = performance.now()
+      const db = await dbMod.getDB()
+      const elapsedMs = performance.now() - startMs
+      const memAfter = process.memoryUsage()
+
+      expect(db.version).toBe(11)
+
+      const readTx = db.transaction('items', 'readonly')
+      let cursor = await readTx.objectStore('items').openCursor()
+      let verifiedCount = 0
+      let verifiedPhotoBytes = 0
+      while (cursor) {
+        const rec = dbMod.normalizeItem(cursor.value)
+        expect(rec.schedule_mode).toBe('datetime')
+        expect(rec.scheduled_date).toBeNull()
+        expect(rec.photos).toHaveLength(1)
+        const idx = Number(rec.id.replace('v10-large-', ''))
+        expect(rec.photos![0]!.startsWith(`data:image/jpeg;base64,PHOTO-${String(idx).padStart(4, '0')}-`)).toBe(true)
+        verifiedPhotoBytes += rec.photos![0]!.length
+        if (idx % 2 === 0) {
+          expect(rec.executed_at?.getSeconds()).toBe(30)
+          expect(rec.executed_at?.getMilliseconds()).toBe(500)
+        }
+        verifiedCount++
+        cursor = await cursor.continue()
+      }
+      await readTx.done
+
+      expect(verifiedCount).toBe(ITEM_COUNT)
+      expect(verifiedPhotoBytes).toBe(totalPhotoBytes)
+
+      console.info('[v10->v11 150MB benchmark]', JSON.stringify({
+        itemCount: verifiedCount,
+        totalPhotoMiB: Number((totalPhotoBytes / (1024 * 1024)).toFixed(2)),
+        migrationElapsedMs: Number(elapsedMs.toFixed(1)),
+        heapUsedBeforeMiB: Number((memBefore.heapUsed / (1024 * 1024)).toFixed(1)),
+        heapUsedAfterMiB: Number((memAfter.heapUsed / (1024 * 1024)).toFixed(1)),
+        rssAfterMiB: Number((memAfter.rss / (1024 * 1024)).toFixed(1)),
+      }))
+    }, 120_000)
+  }
 })
