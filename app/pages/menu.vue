@@ -33,8 +33,9 @@ import { isCloudTimeoutError } from '~/utils/cloudAdapters/httpRetry'
 import { BackupBusyError, runWithBackupLock } from '~/utils/backupLock'
 import { exportLocalBackup } from '~/utils/localBackupExport'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
+import { ItemScheduleError } from '~/utils/itemSchedule'
 import BackupCategoryConflictModal from '~/components/settings/BackupCategoryConflictModal.vue'
-import { deleteDB, getItemsCount } from '~/utils/db'
+import { deleteDB, getItemsCount, getUnscheduledPendingTodoCountFromDB } from '~/utils/db'
 import { useStreakStore } from '~/stores/streak'
 
 const itemsStore = useItemsStore()
@@ -61,6 +62,7 @@ const exportFormat = ref<BackupFormat>('gzip')
 
 // アイテム件数（メニュー画面で写真全量をメモリ展開せずに判定するため軽量カウントを使用）
 const existingItemsCount = ref(0)
+const unscheduledPendingTodoCount = ref(0)
 
 // ローカルバックアップ操作状態
 const isExporting = ref(false)
@@ -150,7 +152,7 @@ function formatBackupError(error: unknown, fallbackKey: string): string {
   if (error instanceof BackupBusyError) return t(error.i18nKey)
   if (isCloudTimeoutError(error)) return t(error.i18nKey)
   if (error instanceof BackupCodecError) return t(error.i18nKey)
-  if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError) {
+  if (error instanceof DailyActivityParseError || error instanceof ExpenseCategoryError || error instanceof ItemScheduleError) {
     return t(error.i18nKey)
   }
   if (error instanceof DOMException && error.name === 'QuotaExceededError') {
@@ -164,10 +166,16 @@ function formatBackupError(error: unknown, fallbackKey: string): string {
 
 async function refreshItemsCount() {
   try {
-    existingItemsCount.value = await getItemsCount()
+    const [total, unscheduled] = await Promise.all([
+      getItemsCount(),
+      getUnscheduledPendingTodoCountFromDB(),
+    ])
+    existingItemsCount.value = total
+    unscheduledPendingTodoCount.value = unscheduled
   }
   catch {
     existingItemsCount.value = itemsStore.items.length
+    unscheduledPendingTodoCount.value = itemsStore.unscheduledPendingTodoCount
   }
 }
 
@@ -514,6 +522,26 @@ function goBack() {
         {{ $t('Tasketをホーム画面に追加して、アプリのように使えます。オフラインでも動作し、起動が高速になります。') }}
       </p>
       <PWAInstallSection />
+    </section>
+
+    <!-- TODO一覧 -->
+    <section class="menu-section card">
+      <h2>
+        <Icon name="mdi:checkbox-marked-circle-outline" />
+        {{ $t('TODO一覧') }}
+      </h2>
+      <p class="section-description">
+        {{ $t('日時なし・日付のみ・日時指定のすべてのTODOを一覧で管理できます。（日時なしの未完了: {count}件）', { count: unscheduledPendingTodoCount }) }}
+      </p>
+      <NuxtLink to="/todos">
+        <UiButton
+          variant="primary"
+          block
+        >
+          <Icon name="mdi:checkbox-marked-circle-outline" />
+          {{ $t('TODO一覧を開く') }}
+        </UiButton>
+      </NuxtLink>
     </section>
 
     <!-- アプリ設定 -->

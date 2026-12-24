@@ -3,7 +3,7 @@
  * クラウドストレージへのデータバックアップ・復元を管理
  */
 
-import type { ExpenseCategory, Preset, HealthData, Item, Routine, RoutineLog, DayTitle, AppSettings, DailyActivity } from './item'
+import type { ExpenseCategory, HealthData, ItemType, MealLog, Routine, RoutineLog, DayTitle, AppSettings, DailyActivity, ScheduleMode } from './item'
 
 export interface SerializedDailyActivity extends Omit<DailyActivity, 'firstOpenedAt'> {
   firstOpenedAt: string
@@ -17,13 +17,28 @@ export type CloudProvider = 's3-compatible' | 'webdav' | 'dropbox' | 'azure-blob
 /**
  * シリアライズされたアイテムデータ（エクスポート形式）
  * エクスポート/バックアップ時に使用する形式で、Date型のフィールドがISO文字列に変換されています。
- * - scheduled_at, created_at: Date型 → ISO文字列
+ * - v11 では schedule_mode ('none' | 'date' | 'datetime') と scheduled_date を明示出力
+ * - v1〜v10 読込時は schedule_mode / scheduled_date が未定義
+ * - scheduled_at: Date | null → string | null
  * - executed_at: Date | null → string | null
+ * - created_at: Date → string
  */
-export interface SerializedItem extends Omit<Item, 'scheduled_at' | 'executed_at' | 'created_at'> {
-  scheduled_at: string
+export interface SerializedItem {
+  id: string
+  title: string
+  amount: number
+  type: ItemType
+  categoryId?: string
+  is_completed: boolean
+  is_important: boolean
+  schedule_mode?: ScheduleMode
+  scheduled_at: string | null
+  scheduled_date?: string | null
   executed_at: string | null
   created_at: string
+  notes: string
+  mealLog?: MealLog
+  photos?: string[]
 }
 
 /**
@@ -158,7 +173,15 @@ export interface CloudTransferOptions {
  * バックアップデータの構造（エクスポートと同じ形式）
  * すべてのDate型フィールドはISO文字列形式でシリアライズされています。
  */
-export interface SerializedPreset extends Omit<Preset, 'created_at'> {
+export interface SerializedPreset {
+  id: string
+  title: string
+  schedule_mode?: ScheduleMode
+  time: string | null
+  type: ItemType
+  categoryId?: string
+  amount: number
+  notes: string
   created_at: string
 }
 

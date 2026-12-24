@@ -311,6 +311,24 @@ describe('collectRecordDates', () => {
       recordedToday: true,
     })
   })
+
+  it('3状態TODO（日時なし未完了は除外・日時なし完了は完了日・日付のみは予定日・未来日は除外）で連続記録を集計する', () => {
+    const dates = collectRecordDates([], [], [
+      createItem({ schedule_mode: 'none', is_completed: false }), // 未完了日時なし -> 除外
+      createItem({ schedule_mode: 'none', is_completed: true, executed_at: new Date(2026, 9, 6, 2, 30) }), // 変更線4で 10/5
+      createItem({ schedule_mode: 'date', scheduled_date: '2026-10-06', mealLog: { calories: 500 } }), // 日付のみ + 食事ログ
+      createItem({ schedule_mode: 'date', scheduled_date: '2026-10-08' }), // 未来日 -> calculateStreakで除外
+    ], 4)
+
+    expect(dates.todo).toEqual(['2026-10-05', '2026-10-06', '2026-10-08'])
+    expect(dates.meal).toEqual(['2026-10-06'])
+    expect(calculateStreak(dates.todo, '2026-10-07')).toMatchObject({
+      current: 2,
+      longest: 2,
+      totalCount: 2,
+      recordedToday: false,
+    })
+  })
 })
 
 describe('parseDailyActivities', () => {

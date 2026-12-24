@@ -16,7 +16,7 @@ const other = 'expense-other'
 const item = createExpenseItem({ id: 'import-item', categoryId: food, scheduled_at: date, created_at: date })
 const preset = {
   id: 'import-preset', type: 'expense' as const, categoryId: food, title: 'Lunch',
-  time: '12:00', amount: 500, notes: '', created_at: date,
+  schedule_mode: 'datetime' as const, time: '12:00', amount: 500, notes: '', created_at: date,
 }
 
 function fixture(overrides: Partial<BackupData> = {}): BackupData {
@@ -145,8 +145,18 @@ describe('JSONとクラウド共通のバックアップ形式', () => {
   it('単一TXカーソル読み出しが写真・全9ストアで createBackupData と完全一致する（背景画像Fileの既存制約を除く）', async () => {
     const photo = `data:image/jpeg;base64,${'ABCDEFGH'.repeat(50)}`
     await addItem({
-      ...item,
       id: 'photo-item',
+      title: '写真付き食事',
+      amount: 0,
+      type: 'todo',
+      is_completed: false,
+      is_important: false,
+      schedule_mode: 'datetime',
+      scheduled_at: date,
+      scheduled_date: null,
+      executed_at: null,
+      created_at: date,
+      notes: '',
       mealLog: { calories: 500, photo, memo: 'メモ🍱' },
       photos: [photo],
     })
@@ -165,7 +175,7 @@ describe('JSONとクラウド共通のバックアップ形式', () => {
     const decoded = await decodeBackupBlob(encoded.blob)
     const parsed = decoded.data as BackupData
 
-    expect(parsed.version).toBe(10)
+    expect(parsed.version).toBe(11)
     expect(parsed.items).toEqual(baseline.items)
     expect(parsed.presets).toEqual(baseline.presets)
     expect(parsed.expenseCategories).toEqual(baseline.expenseCategories)
@@ -238,5 +248,172 @@ describe('JSONとクラウド共通のバックアップ形式', () => {
     const backup = prepareBackupData(fixture())
     await expect(applyBackupData(backup, 'replace', [], { signal: controller.signal })).rejects.toThrow()
     expect(await getAllItems()).toEqual([])
+  })
+
+  it('v11 の 3 状態 TODO・3 状態プリセットを非圧縮 JSON と gzip の両方で完全往復できる', async () => {
+    const { createBackupSnapshotBlobParts } = await import('~/utils/backupData')
+    const { decodeBackupBlob, encodeBackupPartsToBlob } = await import('~/utils/backupCodec')
+    const { createUnscheduledTodo, createDateOnlyTodo, createDateTimeTodo, createUnscheduledPreset, createDateOnlyPreset } = await import('../helpers/factories')
+
+    const unscheduledPending = createUnscheduledTodo({ id: 'u-pending', title: 'あとでやる', created_at: date })
+    const unscheduledDone = createUnscheduledTodo({
+      id: 'u-done',
+      title: '予定なしで完了',
+      is_completed: true,
+      executed_at: new Date('2026-12-05T15:30:00Z'),
+      created_at: date,
+    })
+    const dateOnly = createDateOnlyTodo({
+      id: 'd-only',
+      title: '時刻未定タスク',
+      scheduled_date: '2026-12-10',
+      mealLog: { calories: 480, memo: 'サラダ' },
+      created_at: date,
+    })
+    const dateTime = createDateTimeTodo({ id: 'dt-todo', title: '会議', scheduled_at: date, created_at: date })
+    const pNone = createUnscheduledPreset({ id: 'p-none', title: '日時なしP', created_at: date })
+    const pDate = createDateOnlyPreset({ id: 'p-date', title: '日付のみP', created_at: date })
+
+    for (const row of [unscheduledPending, unscheduledDone, dateOnly, dateTime, item]) {
+      await addItem(row)
+    }
+    for (const p of [pNone, pDate, preset]) {
+      await addPreset(p)
+    }
+
+    for (const format of ['json', 'gzip'] as const) {
+      const snapshot = await createBackupSnapshotBlobParts()
+      const encoded = await encodeBackupPartsToBlob(
+        snapshot.blobParts,
+        { uncompressedBytes: snapshot.uncompressedBytes, itemCount: snapshot.itemCount },
+        { format },
+      )
+      const decoded = await decodeBackupBlob(encoded.blob)
+      expect(decoded.detectedFormat).toBe(format)
+      expect((decoded.data as BackupData).version).toBe(11)
+      const prepared = prepareBackupData(decoded.data)
+
+      await deleteDB()
+      await applyBackupData(prepared, 'replace')
+
+      const restoredItems = await getAllItems()
+      expect(restoredItems).toEqual(expect.arrayContaining([
+        unscheduledPending,
+        unscheduledDone,
+        dateOnly,
+        dateTime,
+        item,
+      ]))
+      const restoredPresets = await getAllPresets()
+      expect(restoredPresets).toEqual(expect.arrayContaining([pNone, pDate, preset]))
+    }
+  })
+
+  it('v10 gzip バックアップを読み込むと全アイテム・プリセットが datetime として安全に取り込まれる', async () => {
+    const { decodeBackupBlob, encodeBackupPartsToBlob } = await import('~/utils/backupCodec')
+    const legacyV10 = {
+      version: 10,
+      exportedAt: date.toISOString(),
+      items: [{
+        id: 'legacy-v10-todo',
+        title: 'v10タスク',
+        amount: 0,
+        type: 'todo',
+        is_completed: false,
+        is_important: true,
+        scheduled_at: date.toISOString(),
+        executed_at: null,
+        created_at: date.toISOString(),
+        notes: 'v10メモ',
+      }],
+      presets: [{
+        id: 'legacy-v10-preset',
+        title: 'v10プリセット',
+        time: '09:30',
+        type: 'todo',
+        amount: 0,
+        notes: '',
+        created_at: date.toISOString(),
+      }],
+      expenseCategories: defaultExpenseCategories,
+    }
+    const rawBytes = new TextEncoder().encode(JSON.stringify(legacyV10))
+    const encoded = await encodeBackupPartsToBlob(
+      [new Blob([rawBytes], { type: 'application/json' })],
+      { uncompressedBytes: rawBytes.byteLength, itemCount: 1 },
+      { format: 'gzip' },
+    )
+    const decoded = await decodeBackupBlob(encoded.blob)
+    expect(decoded.detectedFormat).toBe('gzip')
+
+    await applyBackupData(prepareBackupData(decoded.data), 'replace')
+    const items = await getAllItems()
+    expect(items).toEqual([expect.objectContaining({
+      id: 'legacy-v10-todo',
+      schedule_mode: 'datetime',
+      scheduled_at: date,
+      scheduled_date: null,
+    })])
+    const presets = await getAllPresets()
+    expect(presets).toEqual([expect.objectContaining({
+      id: 'legacy-v10-preset',
+      schedule_mode: 'datetime',
+      time: '09:30',
+    })])
+  })
+
+  it('v12 以降や矛盾した v11 バックアップは DB 書き込み前に拒否し既存データを保護する', async () => {
+    const { ItemScheduleError } = await import('~/utils/itemSchedule')
+    await addItem(item)
+
+    // v12 は拒否
+    expect(() => prepareBackupData(fixture({ version: 12 }))).toThrow('無効なファイル形式です')
+
+    // v11 で完了済み none なのに executed_at: null
+    expect(() => prepareBackupData({
+      version: 11,
+      exportedAt: date.toISOString(),
+      items: [{
+        id: 'bad-v11',
+        title: '不正',
+        amount: 0,
+        type: 'todo',
+        is_completed: true,
+        is_important: false,
+        schedule_mode: 'none',
+        scheduled_at: null,
+        scheduled_date: null,
+        executed_at: null,
+        created_at: date.toISOString(),
+        notes: '',
+      }],
+      presets: [],
+      expenseCategories: defaultExpenseCategories,
+    })).toThrow(ItemScheduleError)
+
+    // v11 で食事ログ付き TODO が none
+    expect(() => prepareBackupData({
+      version: 11,
+      exportedAt: date.toISOString(),
+      items: [{
+        id: 'bad-meal-v11',
+        title: '不正食事',
+        amount: 0,
+        type: 'todo',
+        is_completed: false,
+        is_important: false,
+        schedule_mode: 'none',
+        scheduled_at: null,
+        scheduled_date: null,
+        executed_at: null,
+        created_at: date.toISOString(),
+        notes: '',
+        mealLog: { calories: 500 },
+      }],
+      presets: [],
+      expenseCategories: defaultExpenseCategories,
+    })).toThrow(ItemScheduleError)
+
+    expect(await getAllItems()).toEqual([item])
   })
 })

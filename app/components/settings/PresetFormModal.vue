@@ -3,7 +3,7 @@
  * プリセット追加/編集モーダルコンポーネント
  * プリセットの作成と編集を行うためのフォームを提供
  */
-import type { ItemType, Preset } from '~/types/item'
+import type { ItemType, Preset, ScheduleMode } from '~/types/item'
 import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
 
 const props = defineProps<{
@@ -15,7 +15,8 @@ const emit = defineEmits<{
   close: []
   save: [data: {
     title: string
-    time: string
+    schedule_mode: ScheduleMode
+    time: string | null
     type: ItemType
     amount: number
     notes: string
@@ -25,6 +26,7 @@ const emit = defineEmits<{
 
 // フォームの状態
 const title = ref('')
+const scheduleMode = ref<ScheduleMode>('datetime')
 const time = ref('12:00')
 const type = ref<ItemType>('todo')
 const amount = ref(0)
@@ -42,14 +44,16 @@ watch(() => props.show, (show) => {
     if (props.preset) {
       // 編集モード：プリセットの値をフォームに設定
       title.value = props.preset.title
-      time.value = props.preset.time
       type.value = props.preset.type
+      scheduleMode.value = props.preset.schedule_mode
+      time.value = props.preset.schedule_mode === 'datetime' ? props.preset.time : '12:00'
       amount.value = props.preset.amount
       notes.value = props.preset.notes
     }
     else {
       // 新規作成モード：フォームをリセット
       title.value = ''
+      scheduleMode.value = 'datetime'
       time.value = '12:00'
       type.value = 'todo'
       amount.value = 0
@@ -63,6 +67,14 @@ watch(() => props.show, (show) => {
  */
 function selectType(newType: ItemType) {
   type.value = newType
+  if (newType !== 'todo') {
+    scheduleMode.value = 'datetime'
+  }
+}
+
+function selectScheduleMode(mode: ScheduleMode) {
+  if (type.value !== 'todo' && mode !== 'datetime') return
+  scheduleMode.value = mode
 }
 
 /**
@@ -70,10 +82,12 @@ function selectType(newType: ItemType) {
  */
 function handleSubmit() {
   if (!title.value.trim()) return
+  const resolvedMode: ScheduleMode = type.value === 'todo' ? scheduleMode.value : 'datetime'
 
   emit('save', {
     title: title.value.trim(),
-    time: time.value,
+    schedule_mode: resolvedMode,
+    time: resolvedMode === 'datetime' ? time.value : null,
     type: type.value,
     amount: type.value === 'todo' ? 0 : amount.value,
     notes: notes.value.trim(),
@@ -95,7 +109,7 @@ function handleClose() {
   <UiModal
     :show="show"
     :dark="settings.darkMode"
-    :title="isEditMode ? 'プリセットを編集' : '新規プリセット'"
+    :title="isEditMode ? $t('プリセットを編集') : $t('新規プリセット')"
     @close="handleClose"
   >
     <form
@@ -104,7 +118,7 @@ function handleClose() {
     >
       <!-- 種別選択ボタン -->
       <div class="form-group">
-        <label>種別</label>
+        <label>{{ $t('種別') }}</label>
         <div class="type-buttons">
           <UiButton
             variant="secondary"
@@ -122,7 +136,7 @@ function handleClose() {
             @click="selectType('expense')"
           >
             <Icon name="mdi:cart-outline" />
-            支出
+            {{ $t('支出') }}
           </UiButton>
           <UiButton
             variant="secondary"
@@ -131,14 +145,51 @@ function handleClose() {
             @click="selectType('income')"
           >
             <Icon name="mdi:wallet-plus-outline" />
-            収入
+            {{ $t('収入') }}
           </UiButton>
         </div>
       </div>
 
-      <!-- 時刻 -->
-      <div class="form-group">
-        <label for="preset-time">時刻</label>
+      <!-- 予定状態（TODOプリセットのみ3状態） -->
+      <div
+        v-if="type === 'todo'"
+        class="form-group"
+      >
+        <label>{{ $t('予定') }}</label>
+        <div class="schedule-mode-buttons">
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'none' }"
+            @click="selectScheduleMode('none')"
+          >
+            {{ $t('日時なし') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'date' }"
+            @click="selectScheduleMode('date')"
+          >
+            {{ $t('日付のみ') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'datetime' }"
+            @click="selectScheduleMode('datetime')"
+          >
+            {{ $t('時刻指定') }}
+          </UiButton>
+        </div>
+      </div>
+
+      <!-- 時刻（時刻指定または支出・収入のみ表示） -->
+      <div
+        v-if="scheduleMode === 'datetime' || type !== 'todo'"
+        class="form-group"
+      >
+        <label for="preset-time">{{ $t('時刻') }}</label>
         <UiInput
           id="preset-time"
           v-model="time"
@@ -149,12 +200,12 @@ function handleClose() {
 
       <!-- タイトル -->
       <div class="form-group">
-        <label for="preset-title">タイトル</label>
+        <label for="preset-title">{{ $t('タイトル') }}</label>
         <UiInput
           id="preset-title"
           v-model="title"
           type="text"
-          placeholder="例: 昼食、買い物、給料"
+          :placeholder="$t('例: 昼食、買い物、給料')"
           required
         />
       </div>
@@ -164,13 +215,13 @@ function handleClose() {
         v-if="type !== 'todo'"
         class="form-group"
       >
-        <label for="preset-amount">金額</label>
+        <label for="preset-amount">{{ $t('金額') }}</label>
         <UiInput
           id="preset-amount"
           v-model="amount"
           type="number"
           :min="0"
-          placeholder="金額を入力"
+          :placeholder="$t('金額を入力')"
         />
       </div>
 
@@ -182,12 +233,12 @@ function handleClose() {
       />
 
       <div class="form-group">
-        <label for="preset-notes">備考（任意）</label>
+        <label for="preset-notes">{{ $t('備考（任意）') }}</label>
         <textarea
           id="preset-notes"
           v-model="notes"
           class="form-control textarea"
-          placeholder="備考を入力"
+          :placeholder="$t('備考を入力')"
           rows="2"
         />
       </div>
@@ -198,7 +249,7 @@ function handleClose() {
           variant="secondary"
           @click="handleClose"
         >
-          キャンセル
+          {{ $t('キャンセル') }}
         </UiButton>
         <UiButton
           type="submit"
@@ -206,7 +257,7 @@ function handleClose() {
           :disabled="!title.trim()"
         >
           <Icon :name="isEditMode ? 'mdi:check' : 'mdi:plus'" />
-          {{ isEditMode ? '更新' : '作成' }}
+          {{ isEditMode ? $t('更新') : $t('作成') }}
         </UiButton>
       </div>
     </form>
@@ -228,6 +279,28 @@ function handleClose() {
       // ダークモード対応
       .dark-mode & {
         color: #b0b0b0;
+      }
+    }
+  }
+
+  .schedule-mode-buttons {
+    display: flex;
+    gap: 8px;
+
+    .mode-btn {
+      flex: 1;
+      padding: 8px 6px;
+      font-size: 12px;
+
+      &.active {
+        background: #e3f2fd;
+        color: #1976d2;
+        border-color: #2196f3;
+
+        .dark-mode & {
+          background: rgba(33, 150, 243, 0.25);
+          color: #90caf9;
+        }
       }
     }
   }

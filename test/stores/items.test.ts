@@ -220,14 +220,15 @@ describe('useItemsStore', () => {
     describe('toggleComplete', () => {
       it('完了状態を切り替える', async () => {
         const store = useItemsStore()
-        const { updateItem } = await import('~/utils/db')
+        const { toggleItemCompleteInDB } = await import('~/utils/db')
         const item = createItem({ id: 'item-1', is_completed: false })
         store.items = [item]
-        vi.mocked(updateItem)
+        vi.mocked(toggleItemCompleteInDB)
           .mockResolvedValueOnce({ ...item, is_completed: true })
           .mockResolvedValueOnce({ ...item, is_completed: false })
 
         await store.toggleComplete('item-1')
+        expect(toggleItemCompleteInDB).toHaveBeenCalledWith('item-1')
         expect(store.items[0]!.is_completed).toBe(true)
 
         await store.toggleComplete('item-1')
@@ -238,12 +239,13 @@ describe('useItemsStore', () => {
     describe('toggleImportant', () => {
       it('重要フラグを切り替える', async () => {
         const store = useItemsStore()
-        const { updateItem } = await import('~/utils/db')
+        const { toggleItemImportantInDB } = await import('~/utils/db')
         const item = createItem({ id: 'item-1', is_important: false })
         store.items = [item]
-        vi.mocked(updateItem).mockResolvedValueOnce({ ...item, is_important: true })
+        vi.mocked(toggleItemImportantInDB).mockResolvedValueOnce({ ...item, is_important: true })
 
         await store.toggleImportant('item-1')
+        expect(toggleItemImportantInDB).toHaveBeenCalledWith('item-1')
         expect(store.items[0]!.is_important).toBe(true)
       })
     })
@@ -308,6 +310,64 @@ describe('useItemsStore', () => {
         expect(store.items).toHaveLength(1)
         expect(store.items[0]!.id).toBe('restored-item')
         expect(store.isLoading).toBe(false)
+      })
+    })
+
+    describe('3状態TODO（日時なし・日付のみ・日時指定）のセクション・件数・集計整合性', () => {
+      it('getDailyItemSections が時刻未定・タイムライン・予定なし完了に重複なく分離し、未完了日時なしを含めない', async () => {
+        const { createUnscheduledTodo, createDateOnlyTodo, createDateTimeTodo } = await import('../helpers/factories')
+        const store = useItemsStore()
+        store.items = [
+          createUnscheduledTodo({ id: 'u-pending', is_completed: false }),
+          createUnscheduledTodo({ id: 'u-done', is_completed: true, executed_at: new Date('2025-12-15T19:00:00') }),
+          createDateOnlyTodo({ id: 'd-only', scheduled_date: '2025-12-15' }),
+          createDateTimeTodo({ id: 'dt-1', scheduled_at: new Date('2025-12-15T10:00:00') }),
+          createExpenseItem({ id: 'exp-1', scheduled_at: new Date('2025-12-15T12:00:00') }),
+        ]
+
+        expect(store.unscheduledPendingTodoCount).toBe(1)
+        expect(store.allTodos).toHaveLength(4)
+
+        const sections = store.getDailyItemSections('2025-12-15')
+        expect(sections.dateOnlyTodos.map(i => i.id)).toEqual(['d-only'])
+        expect(sections.timelineItems.map(i => i.id)).toEqual(['dt-1', 'exp-1'])
+        expect(sections.completedUnscheduledTodos.map(i => i.id)).toEqual(['u-done'])
+
+        // 日次・月次・年次の一致（二重集計なし・未完了日時なしは除外）
+        const dayIds = store.getItemsByDate('2025-12-15').map(i => i.id).sort()
+        const monthIds = store.getItemsByMonth('2025-12').map(i => i.id).sort()
+        const yearIds = store.getItemsByYear('2025').map(i => i.id).sort()
+        expect(dayIds).toEqual(['d-only', 'dt-1', 'exp-1', 'u-done'])
+        expect(monthIds).toEqual(dayIds)
+        expect(yearIds).toEqual(dayIds)
+      })
+
+      it('日付変更線（dateChangeLine）の変更で日次・月次・年次の集計日が正しく再計算される', async () => {
+        const { useSettingsStore } = await import('~/stores/settings')
+        const { createUnscheduledTodo, createDateOnlyTodo, createDateTimeTodo } = await import('../helpers/factories')
+        const mockSettings = { dateChangeLine: 0 }
+        vi.mocked(useSettingsStore).mockReturnValue(mockSettings as ReturnType<typeof useSettingsStore>)
+
+        const store = useItemsStore()
+        store.items = [
+          createDateTimeTodo({ id: 'late-dt', scheduled_at: new Date(2026, 0, 1, 2, 0) }),
+          createUnscheduledTodo({ id: 'late-none-done', is_completed: true, executed_at: new Date(2026, 0, 1, 3, 0) }),
+          createDateOnlyTodo({ id: 'fixed-date', scheduled_date: '2026-01-01' }),
+        ]
+
+        // 変更線 0 時: 3 件とも 2026-01-01 / 2026-01 / 2026
+        expect(store.getItemsByDate('2026-01-01').map(i => i.id).sort()).toEqual(['fixed-date', 'late-dt', 'late-none-done'])
+        expect(store.getItemsByYear('2025')).toHaveLength(0)
+
+        // 変更線 4 時に変更 -> datetime と none 完了は 2025-12-31 に移動し、date-only は 2026-01-01 に残る
+        mockSettings.dateChangeLine = 4
+        // items 参照を差し替えて Pinia getter を再評価させる
+        store.items = [...store.items]
+        expect(store.getItemsByDate('2025-12-31').map(i => i.id).sort()).toEqual(['late-dt', 'late-none-done'])
+        expect(store.getItemsByDate('2026-01-01').map(i => i.id)).toEqual(['fixed-date'])
+        expect(store.getItemsByMonth('2025-12')).toHaveLength(2)
+        expect(store.getItemsByYear('2025')).toHaveLength(2)
+        expect(store.getItemsByYear('2026')).toHaveLength(1)
       })
     })
   })

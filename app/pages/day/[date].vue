@@ -29,8 +29,10 @@ const { calculateDailySummary } = useStatistics()
 // URLパラメータから日付を取得
 const dateParam = computed(() => route.params.date as string)
 
-// 選択された日のアイテムを取得
+// 選択された日のアイテムを取得（サマリー・アルバム用統合リストおよび 3 セクション）
 const items = computed(() => itemsStore.getItemsByDate(dateParam.value))
+const sections = computed(() => itemsStore.getDailyItemSections(dateParam.value))
+const unscheduledPendingCount = computed(() => itemsStore.unscheduledPendingTodoCount)
 
 // 日次サマリーを計算
 const summary = computed(() => calculateDailySummary(items.value, dateParam.value))
@@ -60,6 +62,13 @@ function goToNextDay() {
 function goToMonth() {
   const yearMonth = formatYearMonth(dateParam.value)
   router.push(`/month/${yearMonth}`)
+}
+
+/**
+ * TODO専用画面に移動する
+ */
+function goToTodos() {
+  router.push('/todos')
 }
 
 /**
@@ -95,9 +104,11 @@ onMounted(() => {
     <!-- 日付ナビゲーションヘッダー -->
     <DailyHeader
       :display-date="displayDate"
+      :unscheduled-todo-count="unscheduledPendingCount"
       @previous="goToPreviousDay"
       @next="goToNextDay"
       @go-to-month="goToMonth"
+      @go-to-todos="goToTodos"
       @go-to-menu="goToMenu"
       @go-to-search="goToSearch"
     />
@@ -114,8 +125,12 @@ onMounted(() => {
     <!-- 日課チェックリスト -->
     <RoutineChecklist :date="dateParam" />
 
-    <!-- アイテム一覧 -->
-    <ItemList :items="items" />
+    <!-- アイテム一覧（時刻未定のTODO → タイムライン → 予定なしで完了したTODO） -->
+    <ItemList
+      :date-only-todos="sections.dateOnlyTodos"
+      :timeline-items="sections.timelineItems"
+      :completed-unscheduled-todos="sections.completedUnscheduledTodos"
+    />
 
     <!-- アルバム（写真がある場合のみ表示） -->
     <DailyPhotoAlbum :items="items" />

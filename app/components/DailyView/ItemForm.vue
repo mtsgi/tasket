@@ -3,40 +3,63 @@
  * アイテム追加フォームコンポーネント
  * 新規アイテム（TODO、支出、収入）を作成するためのフォームを提供
  */
-import type { ItemType } from '~/types/item'
+import type { ItemType, Preset, ScheduleMode } from '~/types/item'
 import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue'
-import { parseDate } from '~/utils/dateHelpers'
+import { formatDisplayDate, formatYearMonth } from '~/utils/dateHelpers'
 import { ExpenseCategoryError } from '~/utils/expenseCategories'
 import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { clearMealLogRefs } from '~/utils/mealLog'
 import { applyMealAiEstimationToRefs, type MealAiNutritionEstimation } from '~/utils/mealAi'
 import { ALBUM_MAX_PHOTOS } from '~/utils/constants'
+import {
+  buildScheduledDateTimeForEffectiveDay,
+  getEffectiveToday,
+  ItemScheduleError,
+} from '~/utils/itemSchedule'
 
-const props = defineProps<{
-  date: string
-}>()
+const props = withDefaults(defineProps<{
+  date?: string
+  defaultScheduleMode?: ScheduleMode
+  todoOnly?: boolean
+}>(), {
+  defaultScheduleMode: 'datetime',
+  todoOnly: false,
+})
 
 const itemsStore = useItemsStore()
 const presetsStore = usePresetsStore()
 const settingsStore = useSettingsStore()
 const { t } = useI18n()
 const categoryError = ref('')
+const scheduleError = ref('')
 
 // フォームの状態
 const title = ref('')
 const amount = ref(0)
 const type = ref<ItemType>('todo')
+const scheduleMode = ref<ScheduleMode>(props.defaultScheduleMode)
+const targetDate = ref(props.date ?? getEffectiveToday(settingsStore.dateChangeLine))
 const time = ref('12:00')
 const notes = ref('')
 const isImportant = ref(false)
 
-const scheduledAt = computed(() => {
-  const [hours = 0, minutes = 0] = time.value.split(':').map(Number)
-  const date = parseDate(props.date)
-  // 変更線より前の時刻は実効日付の翌日に保存する。
-  if (hours < settingsStore.dateChangeLine) date.setDate(date.getDate() + 1)
-  date.setHours(hours, minutes, 0, 0)
-  return date
+watch(() => props.date, (newDate) => {
+  if (newDate) {
+    targetDate.value = newDate
+  }
+})
+
+const effectiveDateForSubmit = computed(() =>
+  props.date ?? (targetDate.value || getEffectiveToday(settingsStore.dateChangeLine)),
+)
+
+const scheduledAt = computed<Date | null>(() => {
+  if (scheduleMode.value !== 'datetime') return null
+  return buildScheduledDateTimeForEffectiveDay(
+    effectiveDateForSubmit.value,
+    time.value || '12:00',
+    settingsStore.dateChangeLine,
+  )
 })
 const { category, preset: presetCategory, changes: categoryChanges, reset: resetCategory } = useExpenseCategoryAssignment(title, type, scheduledAt)
 
@@ -66,28 +89,51 @@ onMounted(async () => {
   await presetsStore.fetchPresets()
 })
 
-// 現在の種別に対応するプリセットを取得（時刻順にソート、日付変更線を考慮）
+// 現在の種別に対応するプリセットを取得（予定状態・時刻順）
 const filteredPresets = computed(() => {
   return presetsStore.getPresetsByTypeSorted(type.value, settingsStore.dateChangeLine)
 })
 
-// 現在の月の年月文字列を取得
-const currentYearMonth = computed(() => {
-  return formatYearMonth(props.date)
+// 食事ログ付き TODO の日付必須ガード
+const hasMealLogScheduleConflict = computed(() =>
+  type.value === 'todo' && showMealLog.value && scheduleMode.value === 'none',
+)
+
+// オートコンプリート候補を取得
+const autocompleteSuggestions = computed(() => {
+  if (props.todoOnly || !props.date) {
+    return itemsStore.getUniqueTodoTitles
+  }
+  return itemsStore.getUniqueItemTitlesByMonth(formatYearMonth(props.date))
 })
 
-// オートコンプリート候補を取得（月内の一意のアイテム名）
-const autocompleteSuggestions = computed(() => {
-  return itemsStore.getUniqueItemTitlesByMonth(currentYearMonth.value)
-})
+function formatPresetScheduleLabel(preset: Preset): string {
+  if (preset.schedule_mode === 'none') return t('日時なし')
+  if (preset.schedule_mode === 'date') return t('日付のみ')
+  return preset.time
+}
 
 /**
  * アイテム種別を選択
  */
 function selectType(newType: ItemType) {
+  if (props.todoOnly && newType !== 'todo') return
   type.value = newType
   showPresetDropdown.value = false // 種別を変更したらドロップダウンを閉じる
   showCalculator.value = false
+  scheduleError.value = ''
+  if (newType !== 'todo') {
+    scheduleMode.value = 'datetime'
+  }
+}
+
+function selectScheduleMode(mode: ScheduleMode) {
+  if (type.value !== 'todo' && mode !== 'datetime') return
+  scheduleMode.value = mode
+  scheduleError.value = ''
+  if (mode !== 'none' && !targetDate.value) {
+    targetDate.value = props.date ?? getEffectiveToday(settingsStore.dateChangeLine)
+  }
 }
 
 /**
@@ -97,11 +143,18 @@ function selectPreset(presetId: string) {
   const preset = presetsStore.presets.find(p => p.id === presetId)
   if (preset) {
     title.value = preset.title
-    time.value = preset.time
-    type.value = preset.type
+    type.value = props.todoOnly ? 'todo' : preset.type
     amount.value = preset.amount
     notes.value = preset.notes
     presetCategory.value = preset.categoryId
+    scheduleMode.value = type.value === 'todo' ? preset.schedule_mode : 'datetime'
+    if (preset.schedule_mode === 'datetime') {
+      time.value = preset.time
+    }
+    if (scheduleMode.value !== 'none' && !props.date) {
+      targetDate.value = targetDate.value || getEffectiveToday(settingsStore.dateChangeLine)
+    }
+    scheduleError.value = ''
     showPresetDropdown.value = false
   }
 }
@@ -211,17 +264,17 @@ function applyCalculatedAmount(value: number) {
 /**
  * フォーム送信処理
  * 入力データからアイテムを作成し、ストアに追加
- * 注：作成後、種別と時刻はリセットしない（連続入力に便利）
- * 日付変更線を考慮して、0時〜日付変更線までの時刻の場合は翌日の日付を使用
+ * 注：作成後、種別・予定モード・時刻はリセットしない（連続入力に便利）
  */
 async function handleSubmit() {
-  if (!title.value.trim() || isMealAiBusy.value) return
+  if (!title.value.trim() || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
 
   isSubmitting.value = true
   try {
     categoryError.value = ''
+    scheduleError.value = ''
     // 食事ログデータ
-    const mealLogData = showMealLog.value
+    const mealLogData = showMealLog.value && type.value !== 'income'
       ? {
           calories: mealCalories.value,
           protein: mealProtein.value,
@@ -232,19 +285,43 @@ async function handleSubmit() {
         }
       : undefined
 
-    await itemsStore.createItem({
+    const basePayload = {
       title: title.value.trim(),
       amount: type.value === 'todo' ? 0 : amount.value,
       type: type.value,
-      scheduled_at: scheduledAt.value,
       ...categoryChanges(),
       notes: notes.value.trim(),
       mealLog: mealLogData,
       photos: albumPhotos.value.length > 0 ? albumPhotos.value : undefined,
       is_important: type.value === 'todo' ? isImportant.value : false,
-    })
+    }
 
-    // フォームをリセット（種別と時刻はリセットしない）
+    if (scheduleMode.value === 'none') {
+      await itemsStore.createItem({
+        ...basePayload,
+        schedule_mode: 'none',
+        scheduled_at: null,
+        scheduled_date: null,
+      })
+    }
+    else if (scheduleMode.value === 'date') {
+      await itemsStore.createItem({
+        ...basePayload,
+        schedule_mode: 'date',
+        scheduled_date: effectiveDateForSubmit.value,
+        scheduled_at: null,
+      })
+    }
+    else {
+      await itemsStore.createItem({
+        ...basePayload,
+        schedule_mode: 'datetime',
+        scheduled_at: scheduledAt.value!,
+        scheduled_date: null,
+      })
+    }
+
+    // フォームをリセット（種別・予定モード・時刻はリセットしない）
     title.value = ''
     resetCategory()
     amount.value = 0
@@ -264,9 +341,16 @@ async function handleSubmit() {
     albumPhotos.value = []
   }
   catch (error) {
-    if (!(error instanceof ExpenseCategoryError)) throw error
-    categoryError.value = t(error.i18nKey)
-    await useExpenseCategoriesStore().fetchCategories()
+    if (error instanceof ExpenseCategoryError) {
+      categoryError.value = t(error.i18nKey)
+      await useExpenseCategoriesStore().fetchCategories()
+      return
+    }
+    if (error instanceof ItemScheduleError) {
+      scheduleError.value = t(error.i18nKey)
+      return
+    }
+    throw error
   }
   finally {
     isSubmitting.value = false
@@ -278,7 +362,7 @@ async function handleSubmit() {
   <section class="item-form card">
     <h2>
       <Icon name="mdi:plus-circle-outline" />
-      新規アイテム
+      {{ todoOnly ? $t('新規TODO') : $t('新規アイテム') }}
     </h2>
     <form @submit.prevent="handleSubmit">
       <!-- プリセット選択 -->
@@ -317,8 +401,14 @@ async function handleSubmit() {
                 @click="selectPreset(preset.id)"
               >
                 <div class="preset-time">
-                  <Icon name="mdi:clock-outline" />
-                  {{ preset.time }}
+                  <Icon
+                    :name="preset.schedule_mode === 'datetime'
+                      ? 'mdi:clock-outline'
+                      : preset.schedule_mode === 'date'
+                        ? 'mdi:calendar-blank-outline'
+                        : 'mdi:calendar-remove-outline'"
+                  />
+                  {{ formatPresetScheduleLabel(preset) }}
                 </div>
                 <div class="preset-title">
                   {{ preset.title }}
@@ -329,8 +419,11 @@ async function handleSubmit() {
         </UiDropdown>
       </div>
 
-      <!-- 種別選択ボタン（横並び） -->
-      <div class="form-group">
+      <!-- 種別選択ボタン（TODO専用画面では非表示） -->
+      <div
+        v-if="!todoOnly"
+        class="form-group"
+      >
         <div class="type-buttons">
           <UiButton
             variant="secondary"
@@ -362,11 +455,105 @@ async function handleSubmit() {
         </div>
       </div>
 
-      <div class="form-group">
+      <!-- 予定状態選択（TODOのみ3状態） -->
+      <div
+        v-if="type === 'todo'"
+        class="form-group"
+      >
+        <div class="schedule-mode-buttons">
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'none' }"
+            @click="selectScheduleMode('none')"
+          >
+            {{ $t('日時なし') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'date' }"
+            @click="selectScheduleMode('date')"
+          >
+            {{ $t('日付のみ') }}
+          </UiButton>
+          <UiButton
+            variant="secondary"
+            class="mode-btn"
+            :class="{ active: scheduleMode === 'datetime' }"
+            @click="selectScheduleMode('datetime')"
+          >
+            {{ $t('日時指定') }}
+          </UiButton>
+        </div>
+      </div>
+
+      <!-- 食事ログ付きTODOの日付必須ガイド -->
+      <div
+        v-if="hasMealLogScheduleConflict"
+        class="schedule-warning"
+        role="alert"
+      >
+        <Icon name="mdi:alert-circle-outline" />
+        <div class="warning-body">
+          <p>{{ $t('食事ログ付きTODOには日付の指定が必要です。「日付のみ」または「日時指定」を選択してください') }}</p>
+          <UiButton
+            variant="secondary"
+            size="small"
+            @click="selectScheduleMode('date')"
+          >
+            {{ $t('日付のみにする') }}
+          </UiButton>
+        </div>
+      </div>
+
+      <p
+        v-if="scheduleError"
+        class="schedule-error"
+        role="alert"
+      >
+        {{ scheduleError }}
+      </p>
+
+      <!-- 日付・時刻入力 -->
+      <div
+        v-if="scheduleMode === 'date' && !props.date"
+        class="form-group"
+      >
+        <label for="form-target-date">{{ $t('日付') }}</label>
+        <UiInput
+          id="form-target-date"
+          v-model="targetDate"
+          type="date"
+          required
+        />
+      </div>
+
+      <div
+        v-else-if="scheduleMode === 'date' && props.date"
+        class="form-group date-only-indicator"
+      >
+        <Icon name="mdi:calendar-blank-outline" />
+        <span>{{ $t('{date} の時刻未定TODOとして追加されます', { date: formatDisplayDate(props.date) }) }}</span>
+      </div>
+
+      <div
+        v-else-if="scheduleMode === 'datetime'"
+        class="form-group"
+        :class="{ 'datetime-row': !props.date }"
+      >
+        <UiInput
+          v-if="!props.date"
+          id="form-target-date"
+          v-model="targetDate"
+          type="date"
+          required
+        />
         <UiInput
           id="time"
           v-model="time"
           type="time"
+          required
         />
       </div>
 
@@ -625,7 +812,7 @@ async function handleSubmit() {
         type="submit"
         variant="primary"
         block
-        :disabled="isSubmitting || isMealAiBusy || !title.trim()"
+        :disabled="isSubmitting || isMealAiBusy || !title.trim() || hasMealLogScheduleConflict"
       >
         <Icon name="mdi:plus" />
         {{ $t('追加') }}
@@ -652,6 +839,88 @@ async function handleSubmit() {
 </template>
 
 <style lang="scss" scoped>
+.schedule-mode-buttons {
+  display: flex;
+  gap: 8px;
+
+  .mode-btn {
+    flex: 1;
+    padding: 8px 6px;
+    font-size: 12px;
+
+    &.active {
+      background: #e3f2fd;
+      color: #1976d2;
+      border-color: #2196f3;
+
+      .dark-mode & {
+        background: rgba(33, 150, 243, 0.25);
+        color: #90caf9;
+      }
+    }
+  }
+}
+
+.schedule-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background-color: #fff8e1;
+  border: 1px solid #ffe082;
+  color: #795548;
+  font-size: 13px;
+  line-height: 1.5;
+
+  p {
+    margin: 0 0 8px;
+  }
+
+  .dark-mode & {
+    background-color: rgba(255, 193, 7, 0.12);
+    border-color: rgba(255, 193, 7, 0.35);
+    color: #ffe082;
+  }
+}
+
+.schedule-error {
+  color: #d32f2f;
+  font-size: 13px;
+  margin: 0 0 12px;
+
+  .dark-mode & {
+    color: #ef9a9a;
+  }
+}
+
+.date-only-indicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background-color: #f5f7fa;
+  color: #555;
+  font-size: 13px;
+
+  .dark-mode & {
+    background-color: #2a2a2a;
+    color: #c0c0c0;
+  }
+}
+
+.datetime-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+
+  @media (max-width: 380px) {
+    grid-template-columns: 1fr;
+  }
+}
+
 .item-form {
   h2 {
     font-size: 16px;

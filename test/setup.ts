@@ -13,11 +13,19 @@ vi.mock('~/utils/db', () => ({
   // Item 関連
   getAllItems: vi.fn().mockResolvedValue([]),
   getItemsCount: vi.fn().mockResolvedValue(0),
+  normalizeItem: vi.fn(item => item),
   getItemById: vi.fn().mockResolvedValue(undefined),
   addItem: vi.fn().mockResolvedValue(undefined),
   updateItem: vi.fn().mockResolvedValue(undefined),
+  toggleItemCompleteInDB: vi.fn().mockResolvedValue(undefined),
+  toggleItemImportantInDB: vi.fn().mockResolvedValue(undefined),
+  transitionTodoScheduleInDB: vi.fn().mockResolvedValue(undefined),
+  updateItemWithEditInDB: vi.fn().mockResolvedValue(undefined),
   deleteItem: vi.fn().mockResolvedValue(undefined),
   getItemsByDateRange: vi.fn().mockResolvedValue([]),
+  getUnscheduledTodosFromDB: vi.fn().mockResolvedValue([]),
+  getUnscheduledPendingTodoCountFromDB: vi.fn().mockResolvedValue(0),
+  getItemsByEffectiveDateFromDB: vi.fn().mockResolvedValue([]),
 
   // DayTitle 関連
   getDayTitleByDate: vi.fn().mockResolvedValue(undefined),
@@ -40,6 +48,7 @@ vi.mock('~/utils/db', () => ({
   getRoutineLogsByDateRange: vi.fn().mockResolvedValue([]),
 
   // Preset 関連
+  normalizePreset: vi.fn(preset => preset),
   getAllPresets: vi.fn().mockResolvedValue([]),
   getPresetById: vi.fn().mockResolvedValue(undefined),
   addPreset: vi.fn().mockResolvedValue(undefined),
@@ -74,7 +83,7 @@ vi.mock('~/utils/db', () => ({
 
   // DB接続
   DB_NAME: 'tasket-db',
-  DB_VERSION: 10,
+  DB_VERSION: 11,
   getDB: vi.fn(),
   closeDB: vi.fn(),
   deleteDB: vi.fn().mockResolvedValue(undefined),

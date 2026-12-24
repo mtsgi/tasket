@@ -1,4 +1,4 @@
-import type { ExpenseCategory, ExpenseCategoryChartType, Item } from '~/types/item'
+import type { ExpenseCategory, ExpenseCategoryChartType, Item } from '../types/item'
 
 const builtInCategories = [
   ['food', '食費', '#c85d23', 'mdi:food'],
@@ -50,7 +50,7 @@ export function latestExpenseCategory(
   items: Item[], categories: ReadonlyMap<string, ExpenseCategory>, title: string, scheduledAt: Date, excludedId?: string,
 ): string | undefined {
   const cutoff = scheduledAt.getTime()
-  let latest: Item | undefined
+  let latest: Extract<Item, { type: 'expense' }> | undefined
   for (const item of items) {
     if (item.type !== 'expense' || item.title !== title.trim() || item.id === excludedId
       || !item.categoryId || !categories.has(item.categoryId) || !(item.scheduled_at.getTime() <= cutoff)) {
@@ -65,7 +65,7 @@ export function latestExpenseCategory(
 }
 
 export function groupExpenseCategories(items: Item[], categories: ReadonlyMap<string, ExpenseCategory>) {
-  const groups = new Map<string | undefined, { categoryId?: string, amount: number, items: Item[] }>()
+  const groups = new Map<string | undefined, { categoryId?: string, amount: number, items: Extract<Item, { type: 'expense' }>[] }>()
   for (const item of items) {
     if (item.type !== 'expense') continue
     const categoryId = item.categoryId && categories.has(item.categoryId) ? item.categoryId : undefined

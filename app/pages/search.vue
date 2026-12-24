@@ -4,11 +4,13 @@
  * アイテムをキーワードや種別で検索できます。
  */
 import ItemCard from '~/components/shared/ItemCard.vue'
-import type { Item, ItemType } from '~/types/item'
+import type { Item, ItemType, ScheduleMode } from '~/types/item'
 import { categoryName, matchesCategory } from '~/utils/expenseCategories'
+import { getItemAggregationDate } from '~/utils/itemSchedule'
 
 const router = useRouter()
 const itemsStore = useItemsStore()
+const settingsStore = useSettingsStore()
 const categories = useExpenseCategoriesStore()
 const { t } = useI18n()
 const categoryFilter = ref('')
@@ -20,6 +22,15 @@ const searchKeyword = ref('')
 // フィルタ用の種別
 const selectedType = ref<ItemType | ''>('')
 
+// 予定状態フィルタ
+const scheduleModeFilter = ref<ScheduleMode | 'all'>('all')
+
+// 完了状態フィルタ
+const completionFilter = ref<'all' | 'pending' | 'completed'>('all')
+
+// 重要フラグフィルタ
+const importantFilter = ref<'all' | 'important'>('all')
+
 // 食事ログフィルタ
 const mealLogFilter = ref<'all' | 'with' | 'without'>('all')
 
@@ -29,7 +40,17 @@ const dateRangeEnd = ref('')
 
 // 検索条件が入力されているかどうか
 const hasSearchCriteria = computed(() => {
-  return !!(searchKeyword.value || selectedType.value || dateRangeStart.value || dateRangeEnd.value || mealLogFilter.value !== 'all' || categoryFilter.value)
+  return !!(
+    searchKeyword.value
+    || selectedType.value
+    || scheduleModeFilter.value !== 'all'
+    || completionFilter.value !== 'all'
+    || importantFilter.value !== 'all'
+    || dateRangeStart.value
+    || dateRangeEnd.value
+    || mealLogFilter.value !== 'all'
+    || categoryFilter.value
+  )
 })
 
 // 検索結果
@@ -42,26 +63,36 @@ const searchResults = computed(() => {
   const type = selectedType.value === '' ? undefined : selectedType.value
   let results = itemsStore.searchItems(searchKeyword.value, type)
 
-  // 日付範囲フィルタを適用
+  // 予定状態フィルタを適用
+  if (scheduleModeFilter.value !== 'all') {
+    results = results.filter(item => item.schedule_mode === scheduleModeFilter.value)
+  }
+
+  // 完了状態フィルタを適用
+  if (completionFilter.value === 'completed') {
+    results = results.filter(item => item.is_completed)
+  }
+  else if (completionFilter.value === 'pending') {
+    results = results.filter(item => !item.is_completed)
+  }
+
+  // 重要フラグフィルタを適用
+  if (importantFilter.value === 'important') {
+    results = results.filter(item => item.is_important)
+  }
+
+  // 日付範囲フィルタを適用（共通の集計日ルールを使用。日時なし未完了は期間指定時のみ除外）
   if (dateRangeStart.value || dateRangeEnd.value) {
+    const dateChangeLine = settingsStore.dateChangeLine
     results = results.filter((item) => {
-      const itemDate = new Date(item.scheduled_at)
-
-      if (dateRangeStart.value) {
-        const startDate = new Date(dateRangeStart.value)
-        if (itemDate < startDate) {
-          return false
-        }
+      const aggDate = getItemAggregationDate(item, dateChangeLine)
+      if (!aggDate) return false
+      if (dateRangeStart.value && aggDate < dateRangeStart.value) {
+        return false
       }
-
-      if (dateRangeEnd.value) {
-        const endDate = new Date(dateRangeEnd.value)
-        endDate.setHours(23, 59, 59, 999) // 終了日の最後まで含める
-        if (itemDate > endDate) {
-          return false
-        }
+      if (dateRangeEnd.value && aggDate > dateRangeEnd.value) {
+        return false
       }
-
       return true
     })
   }
@@ -108,11 +139,16 @@ function resetMealLogFilter() {
 }
 
 /**
- * アイテムの日のページに移動
+ * アイテムの日のページ、または日時なし未完了 TODO は TODO 一覧へ移動
  */
 function goToItemDay(item: Item) {
-  const dateString = formatDate(item.scheduled_at)
-  router.push(`/day/${dateString}`)
+  const aggDate = getItemAggregationDate(item, settingsStore.dateChangeLine)
+  if (aggDate) {
+    router.push(`/day/${aggDate}`)
+  }
+  else {
+    router.push('/todos')
+  }
 }
 
 // マウント時にアイテムを取得
@@ -126,6 +162,7 @@ onMounted(() => {
     <!-- ヘッダー -->
     <header class="search-header">
       <button
+        type="button"
         class="btn btn-secondary btn-icon"
         :aria-label="$t('戻る')"
         @click="goBack"
@@ -160,6 +197,7 @@ onMounted(() => {
         </label>
         <div class="type-filters">
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: selectedType === '' }"
             @click="resetTypeFilter"
@@ -168,6 +206,7 @@ onMounted(() => {
             {{ $t('すべて') }}
           </button>
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: selectedType === 'todo' }"
             @click="selectedType = 'todo'"
@@ -176,6 +215,7 @@ onMounted(() => {
             {{ $t('TODO') }}
           </button>
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: selectedType === 'expense' }"
             @click="selectedType = 'expense'"
@@ -184,12 +224,98 @@ onMounted(() => {
             {{ $t('支出') }}
           </button>
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: selectedType === 'income' }"
             @click="selectedType = 'income'"
           >
             <Icon name="mdi:cash-plus" />
             {{ $t('収入') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 予定状態でフィルタ -->
+      <div class="form-group">
+        <label>
+          <Icon name="mdi:calendar-clock" />
+          {{ $t('予定状態でフィルタ') }}
+        </label>
+        <div class="type-filters">
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: scheduleModeFilter === 'all' }"
+            @click="scheduleModeFilter = 'all'"
+          >
+            {{ $t('すべて') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: scheduleModeFilter === 'none' }"
+            @click="scheduleModeFilter = 'none'"
+          >
+            {{ $t('日時なし') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: scheduleModeFilter === 'date' }"
+            @click="scheduleModeFilter = 'date'"
+          >
+            {{ $t('日付のみ') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: scheduleModeFilter === 'datetime' }"
+            @click="scheduleModeFilter = 'datetime'"
+          >
+            {{ $t('日時指定') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 完了状態・重要フラグでフィルタ -->
+      <div class="form-group">
+        <label>
+          <Icon name="mdi:check-circle-outline" />
+          {{ $t('完了状態・重要でフィルタ') }}
+        </label>
+        <div class="type-filters">
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: completionFilter === 'all' }"
+            @click="completionFilter = 'all'"
+          >
+            {{ $t('すべて') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: completionFilter === 'pending' }"
+            @click="completionFilter = 'pending'"
+          >
+            {{ $t('未完了') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: completionFilter === 'completed' }"
+            @click="completionFilter = 'completed'"
+          >
+            {{ $t('完了済み') }}
+          </button>
+          <button
+            type="button"
+            class="filter-btn"
+            :class="{ active: importantFilter === 'important' }"
+            @click="importantFilter = importantFilter === 'important' ? 'all' : 'important'"
+          >
+            <Icon :name="importantFilter === 'important' ? 'mdi:star' : 'mdi:star-outline'" />
+            {{ $t('重要のみ') }}
           </button>
         </div>
       </div>
@@ -223,6 +349,7 @@ onMounted(() => {
         </label>
         <div class="type-filters">
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: mealLogFilter === 'all' }"
             @click="resetMealLogFilter"
@@ -231,6 +358,7 @@ onMounted(() => {
             {{ $t('すべて') }}
           </button>
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: mealLogFilter === 'with' }"
             @click="mealLogFilter = 'with'"
@@ -239,6 +367,7 @@ onMounted(() => {
             {{ $t('食事ログあり') }}
           </button>
           <button
+            type="button"
             class="filter-btn"
             :class="{ active: mealLogFilter === 'without' }"
             @click="mealLogFilter = 'without'"

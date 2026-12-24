@@ -122,7 +122,7 @@ describe('クラウドバックアップと復元', () => {
   it('プリセットを含まない旧バックアップを復元し、カテゴリ定義とグラフ設定を保持する', async () => {
     await addPreset({
       id: 'local-preset', type: 'expense', categoryId: 'expense-food', title: 'ランチ',
-      amount: 700, time: '12:00', notes: '', created_at: date,
+      schedule_mode: 'datetime', amount: 700, time: '12:00', notes: '', created_at: date,
     })
     await saveExpenseCategory('local-category', { name: '仕事', color: '#111111', icon: 'mdi:tag-outline' }, true)
     await useSettingsStore().setExpenseCategoryChartType('bar')
@@ -184,7 +184,9 @@ describe('クラウドバックアップと復元', () => {
       type: 'todo',
       is_completed: true,
       is_important: false,
+      schedule_mode: 'datetime',
       scheduled_at: date,
+      scheduled_date: null,
       executed_at: date,
       created_at: date,
       notes: 'メモ',
@@ -193,7 +195,7 @@ describe('クラウドバックアップと復元', () => {
     })
     const preset = {
       id: 'lunch-preset', type: 'expense' as const, categoryId: 'expense-food', title: 'ランチ',
-      amount: 700, time: '12:00', notes: 'メモ', created_at: date,
+      schedule_mode: 'datetime' as const, amount: 700, time: '12:00', notes: 'メモ', created_at: date,
     }
     await addPreset(preset)
     await useSettingsStore().setExpenseCategoryChartType('bar')
@@ -236,7 +238,7 @@ describe('クラウドバックアップと復元', () => {
     const decoded = await decodeBackupBlob(uploadedPayload!.blob)
     expect(decoded.detectedFormat).toBe('gzip')
     expect(decoded.data).toMatchObject({
-      version: 10,
+      version: 11,
       presets: [{ ...preset, created_at: date.toISOString() }],
       expenseCategories: expect.arrayContaining([expect.objectContaining({ id: 'expense-food' })]),
       appSettings: [expect.objectContaining({ expenseCategoryChartType: 'bar' })],
