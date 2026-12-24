@@ -7,6 +7,7 @@
  */
 import dayjs from 'dayjs'
 import type {
+  CompletedAtConfirmation,
   ExecutedAtClearConfirmation,
   Item,
   ItemEditPayload,
@@ -243,6 +244,46 @@ export function createExecutedAtClearConfirmation(
   }
 }
 
+/** 完了済み TODO（executed_at: null）の完了日時確定確認スナップショットを生成する */
+export function createCompletedAtConfirmation(
+  executedAt: Date | null,
+  isCompleted: boolean,
+): CompletedAtConfirmation {
+  return {
+    executedAtMs: executedAt ? executedAt.getTime() : null,
+    isCompleted,
+  }
+}
+
+/**
+ * 完了済み TODO（executed_at: null）の予定解除に伴う完了日時確定確認を最新レコードに対して検証する。
+ * - 確認開始時点の完了状態または実績日時が最新レコードと異なる場合は上書きせず再確認を要求する。
+ */
+function evaluateCompletedAtConfirmation(
+  latestItem: Item,
+  confirmation: CompletedAtConfirmation | undefined,
+): ScheduleTransitionPlan | null {
+  if (!confirmation) return null
+  if (latestItem.is_completed !== confirmation.isCompleted) {
+    return {
+      status: 'blocked',
+      code: 'CONCURRENT_STATE_CHANGED',
+      i18nKey: '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください',
+      latestItem,
+    }
+  }
+  const latestExecutedAtMs = latestItem.executed_at ? latestItem.executed_at.getTime() : null
+  if (latestExecutedAtMs !== confirmation.executedAtMs) {
+    return {
+      status: 'blocked',
+      code: 'CONCURRENT_STATE_CHANGED',
+      i18nKey: '他のタブで実行日時が設定されたため、最新の内容を確認して再度操作してください',
+      latestItem,
+    }
+  }
+  return null
+}
+
 /**
  * 未完了 TODO を日時なしへ変更する際の実績日時クリア確認を最新レコードに対して検証する。
  * - 確認時点の完了状態または実績日時（ミリ秒精度）が最新レコードと一致しない場合は削除せず再確認・競合を返す。
@@ -296,7 +337,7 @@ function evaluatePendingClearConfirmation(
 /**
  * TODO 予定状態の遷移計画を最新レコードに対して評価する（純粋関数）。
  * - 完了済み＋既存 executed_at あり → 秒・ミリ秒まで維持して解除
- * - 完了済み＋既存 executed_at なし → 自動補完せず needs_completed_at を返却
+ * - 完了済み＋既存 executed_at なし → 自動補完せず needs_completed_at を返却、確定時は確認開始時スナップショットと照合
  * - 未完了＋手動 executed_at あり → 確認スナップショット一致時のみクリア、不一致・未確認は再確認を要求
  * - 食事ログあり → none 変更を blocked で拒否（暗黙削除しない）
  */
@@ -334,6 +375,14 @@ export function planScheduleTransition(
         i18nKey: '他のタブでアイテムの状態が変更されました。最新の内容を確認して再度操作してください',
         latestItem: currentItem,
       }
+    }
+
+    if (intent.completedAt !== undefined || intent.completedAtConfirmation !== undefined) {
+      const completedCheck = evaluateCompletedAtConfirmation(
+        currentItem,
+        intent.completedAtConfirmation ?? createCompletedAtConfirmation(null, true),
+      )
+      if (completedCheck) return completedCheck
     }
 
     if (currentItem.is_completed) {
@@ -410,7 +459,7 @@ export function planScheduleTransition(
  * 編集モーダルからの部分更新パッチを最新レコード（IndexedDB）に対して評価する（純粋関数）。
  * - 未変更フィールドは最新レコードの値をそのまま保持し、別タブの並行更新を上書きしない。
  * - 実績日時を明示編集していない場合は秒・ミリ秒まで元の値を保持する。
- * - planScheduleTransition と同一の遷移・削除確認・競合再検証ルールを適用する。
+ * - planScheduleTransition と同一の遷移・削除確認・完了日時確定確認・競合再検証ルールを適用する。
  */
 export function applyItemEditTransition(
   latestItem: Item,
@@ -489,6 +538,12 @@ export function applyItemEditTransition(
         latestItem,
       }
     }
+
+    const completedCheck = evaluateCompletedAtConfirmation(
+      latestItem,
+      payload.completedAtConfirmation,
+    )
+    if (completedCheck) return completedCheck
 
     if (latestItem.is_completed) {
       if (!nextExecutedAt || !isValidDateInstance(nextExecutedAt)) {

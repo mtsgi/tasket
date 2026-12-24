@@ -8,6 +8,7 @@ import {
   ItemScheduleTransitionError,
   validateItemSchedule,
   validatePresetSchedule,
+  createCompletedAtConfirmation,
   createExecutedAtClearConfirmation,
   planScheduleTransition,
   applyItemEditTransition,
@@ -229,7 +230,7 @@ describe('itemSchedule ユーティリティ', () => {
       }
     })
 
-    it('完了済み TODO で executed_at が null の場合は自動補完せず明示的な完了日時指定を要求する', () => {
+    it('完了済み TODO で executed_at が null の場合は自動補完せず明示的な完了日時指定を要求し、確定時は確認開始時スナップショットと照合する', () => {
       const completedWithoutExec = createDateTimeTodo({
         id: 'done-no-exec',
         is_completed: true,
@@ -241,11 +242,74 @@ describe('itemSchedule ユーティリティ', () => {
       expect(pendingPlan.status).toBe('needs_completed_at')
       expect(() => assertTransitionReady(pendingPlan)).toThrow(ItemScheduleTransitionError)
 
-      // 明示的な完了日時を渡すと確定できる
+      // 確認開始後に別タブで実績日時が設定された場合は上書きせず CONCURRENT_STATE_CHANGED で拒否する
+      const concurrentExec = new Date(2026, 11, 14, 15, 30, 45, 678)
       const explicitCompletedAt = new Date('2026-12-14T20:15:00')
+      const confirmation = createCompletedAtConfirmation(null, true)
+      const execRacePlan = planScheduleTransition(
+        { ...completedWithoutExec, executed_at: concurrentExec },
+        {
+          schedule_mode: 'none',
+          completedAt: explicitCompletedAt,
+          completedAtConfirmation: confirmation,
+        },
+      )
+      expect(execRacePlan.status).toBe('blocked')
+      if (execRacePlan.status === 'blocked') {
+        expect(execRacePlan.code).toBe('CONCURRENT_STATE_CHANGED')
+        expect(execRacePlan.latestItem.executed_at?.getTime()).toBe(concurrentExec.getTime())
+      }
+
+      // 確認開始後に別タブで未完了へ戻された場合も上書きせず CONCURRENT_STATE_CHANGED で拒否する
+      const statusRacePlan = planScheduleTransition(
+        { ...completedWithoutExec, is_completed: false, executed_at: null },
+        {
+          schedule_mode: 'none',
+          completedAt: explicitCompletedAt,
+          completedAtConfirmation: confirmation,
+        },
+      )
+      expect(statusRacePlan.status).toBe('blocked')
+      if (statusRacePlan.status === 'blocked') {
+        expect(statusRacePlan.code).toBe('CONCURRENT_STATE_CHANGED')
+        expect(statusRacePlan.latestItem.is_completed).toBe(false)
+      }
+
+      // applyItemEditTransition でも同じスナップショット照合を行う
+      const editExecRace = applyItemEditTransition(
+        { ...completedWithoutExec, executed_at: concurrentExec },
+        {
+          schedule: { schedule_mode: 'none' },
+          hasExecutedAtChange: true,
+          executed_at: explicitCompletedAt,
+          completedAtConfirmation: confirmation,
+        },
+      )
+      expect(editExecRace.status).toBe('blocked')
+      if (editExecRace.status === 'blocked') {
+        expect(editExecRace.code).toBe('CONCURRENT_STATE_CHANGED')
+        expect(editExecRace.latestItem.executed_at?.getTime()).toBe(concurrentExec.getTime())
+      }
+
+      const editStatusRace = applyItemEditTransition(
+        { ...completedWithoutExec, is_completed: false, executed_at: null },
+        {
+          schedule: { schedule_mode: 'none' },
+          hasExecutedAtChange: true,
+          executed_at: explicitCompletedAt,
+          completedAtConfirmation: confirmation,
+        },
+      )
+      expect(editStatusRace.status).toBe('blocked')
+      if (editStatusRace.status === 'blocked') {
+        expect(editStatusRace.code).toBe('CONCURRENT_STATE_CHANGED')
+      }
+
+      // 最新レコードが確認開始時スナップショットと一致すれば確定できる
       const confirmed = assertTransitionReady(planScheduleTransition(completedWithoutExec, {
         schedule_mode: 'none',
         completedAt: explicitCompletedAt,
+        completedAtConfirmation: confirmation,
       }))
       expect(confirmed).toMatchObject({
         id: 'done-no-exec',

@@ -3,7 +3,15 @@
  * アイテム編集モーダルコンポーネント
  * 既存アイテムの編集・削除機能を提供
  */
-import type { ExecutedAtClearConfirmation, Item, ItemEditPayload, ItemType, MealLog, ScheduleMode } from '~/types/item'
+import type {
+  CompletedAtConfirmation,
+  ExecutedAtClearConfirmation,
+  Item,
+  ItemEditPayload,
+  ItemType,
+  MealLog,
+  ScheduleMode,
+} from '~/types/item'
 import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { useItemsStore } from '~/stores/items'
 import { formatDate, formatDateTime, formatTime, formatYearMonth } from '~/utils/dateHelpers'
@@ -14,6 +22,7 @@ import { applyMealAiEstimationToRefs, type MealAiNutritionEstimation } from '~/u
 import { ALBUM_MAX_PHOTOS } from '~/utils/constants'
 import {
   buildScheduledDateTimeExplicit,
+  createCompletedAtConfirmation,
   createExecutedAtClearConfirmation,
   getEffectiveToday,
   ItemScheduleError,
@@ -101,8 +110,9 @@ const executedTime = ref(
 )
 const executedAtEdited = ref(false)
 
-// 完了済み（executed_at: null）→ none への遷移時に、明示的な完了日時確定を要求する状態
+// 完了済み（executed_at: null）→ none への遷移時に、明示的な完了日時確定とスナップショット照合を要求する状態
 const needsCompletedAtConfirmation = ref(false)
+const pendingCompletedAtConfirmation = ref<CompletedAtConfirmation | null>(null)
 // 未完了（手動 executed_at あり）→ none への遷移時に、スナップショット照合付きの明示確認を要求する状態
 const needsClearExecutedConfirmation = ref(false)
 const confirmClearExecutedAt = ref(false)
@@ -193,16 +203,21 @@ function prepareUnscheduledExecutedState() {
   confirmClearExecutedAt.value = false
   needsClearExecutedConfirmation.value = false
   needsCompletedAtConfirmation.value = false
+  pendingCompletedAtConfirmation.value = null
   pendingClearConfirmation.value = null
 
   if (latestItem.value.is_completed) {
+    if (!latestItem.value.executed_at) {
+      needsCompletedAtConfirmation.value = true
+      pendingCompletedAtConfirmation.value = createCompletedAtConfirmation(
+        latestItem.value.executed_at,
+        latestItem.value.is_completed,
+      )
+    }
     if (!executedDate.value || !executedTime.value) {
       const refDate = latestItem.value.executed_at ?? new Date()
       executedDate.value = formatDate(refDate)
       executedTime.value = formatTime(refDate)
-      if (!latestItem.value.executed_at) {
-        needsCompletedAtConfirmation.value = true
-      }
     }
   }
   else {
@@ -221,6 +236,18 @@ function prepareUnscheduledExecutedState() {
   }
 }
 
+function resetUnscheduledConfirmationState() {
+  if (needsCompletedAtConfirmation.value && !executedAtEdited.value) {
+    executedDate.value = latestItem.value.executed_at ? formatDate(latestItem.value.executed_at) : ''
+    executedTime.value = latestItem.value.executed_at ? formatTime(latestItem.value.executed_at) : ''
+  }
+  needsCompletedAtConfirmation.value = false
+  pendingCompletedAtConfirmation.value = null
+  needsClearExecutedConfirmation.value = false
+  confirmClearExecutedAt.value = false
+  pendingClearConfirmation.value = null
+}
+
 function selectScheduleMode(nextMode: ScheduleMode) {
   if (type.value !== 'todo' && nextMode !== 'datetime') return
   scheduleMode.value = nextMode
@@ -230,10 +257,7 @@ function selectScheduleMode(nextMode: ScheduleMode) {
     prepareUnscheduledExecutedState()
   }
   else {
-    needsCompletedAtConfirmation.value = false
-    needsClearExecutedConfirmation.value = false
-    confirmClearExecutedAt.value = false
-    pendingClearConfirmation.value = null
+    resetUnscheduledConfirmationState()
     if (!date.value) date.value = getEffectiveToday(settings.dateChangeLine)
     if (nextMode === 'datetime' && !time.value) time.value = '12:00'
   }
@@ -248,10 +272,7 @@ function selectType(newType: ItemType) {
   scheduleError.value = ''
   if (newType !== 'todo') {
     scheduleMode.value = 'datetime'
-    needsCompletedAtConfirmation.value = false
-    needsClearExecutedConfirmation.value = false
-    confirmClearExecutedAt.value = false
-    pendingClearConfirmation.value = null
+    resetUnscheduledConfirmationState()
     if (!date.value) date.value = getEffectiveToday(settings.dateChangeLine)
     if (!time.value) time.value = '12:00'
   }
@@ -353,6 +374,11 @@ async function handleSubmit() {
       payload.executed_at = buildEditedExecutedAt()
     }
 
+    // 完了済み TODO（executed_at: null）の完了日時確定スナップショット
+    if (needsCompletedAtConfirmation.value && pendingCompletedAtConfirmation.value) {
+      payload.completedAtConfirmation = pendingCompletedAtConfirmation.value
+    }
+
     // 実績日時クリア確認スナップショット（確認済みかつ対象スナップショットがある場合のみ送信）
     if (
       needsClearExecutedConfirmation.value
@@ -374,10 +400,13 @@ async function handleSubmit() {
     }
     if (error instanceof ItemScheduleTransitionError) {
       if (error.code === 'NEEDS_COMPLETED_AT') {
+        const latest = error.latestItem ?? latestItem.value
         const refDate = error.suggestedExecutedAt ?? new Date()
         executedDate.value = formatDate(refDate)
         executedTime.value = formatTime(refDate)
+        executedAtEdited.value = false
         needsCompletedAtConfirmation.value = true
+        pendingCompletedAtConfirmation.value = createCompletedAtConfirmation(latest.executed_at, latest.is_completed)
         needsClearExecutedConfirmation.value = false
         confirmClearExecutedAt.value = false
         pendingClearConfirmation.value = null
@@ -387,6 +416,8 @@ async function handleSubmit() {
       if (error.code === 'NEEDS_CLEAR_EXECUTED_AT_CONFIRMATION') {
         const latest = error.latestItem ?? latestItem.value
         const targetExecutedAt = error.existingExecutedAt ?? latest.executed_at
+        needsCompletedAtConfirmation.value = false
+        pendingCompletedAtConfirmation.value = null
         if (targetExecutedAt) {
           pendingClearExecutedLabel.value = formatDateTime(targetExecutedAt)
           pendingClearConfirmation.value = createExecutedAtClearConfirmation(targetExecutedAt, latest.is_completed)
@@ -404,15 +435,29 @@ async function handleSubmit() {
         confirmClearExecutedAt.value = false
         needsClearExecutedConfirmation.value = false
         pendingClearConfirmation.value = null
-        if (
-          error.latestItem?.is_completed
-          && error.latestItem.executed_at === null
-          && scheduleMode.value === 'none'
-        ) {
-          const refDate = new Date()
-          executedDate.value = formatDate(refDate)
-          executedTime.value = formatTime(refDate)
-          needsCompletedAtConfirmation.value = true
+        needsCompletedAtConfirmation.value = false
+        pendingCompletedAtConfirmation.value = null
+        if (error.latestItem) {
+          const latest = error.latestItem
+          if (latest.is_completed && latest.executed_at === null && scheduleMode.value === 'none') {
+            const refDate = new Date()
+            executedDate.value = formatDate(refDate)
+            executedTime.value = formatTime(refDate)
+            executedAtEdited.value = false
+            needsCompletedAtConfirmation.value = true
+            pendingCompletedAtConfirmation.value = createCompletedAtConfirmation(latest.executed_at, latest.is_completed)
+          }
+          else {
+            executedDate.value = latest.executed_at ? formatDate(latest.executed_at) : ''
+            executedTime.value = latest.executed_at ? formatTime(latest.executed_at) : ''
+            executedAtEdited.value = false
+            if (!latest.is_completed && latest.executed_at && scheduleMode.value === 'none') {
+              pendingClearExecutedLabel.value = formatDateTime(latest.executed_at)
+              pendingClearConfirmation.value = createExecutedAtClearConfirmation(latest.executed_at, latest.is_completed)
+              needsClearExecutedConfirmation.value = true
+              confirmClearExecutedAt.value = false
+            }
+          }
         }
         scheduleError.value = t(error.i18nKey)
         return

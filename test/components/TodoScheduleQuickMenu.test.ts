@@ -289,4 +289,124 @@ describe('TodoScheduleQuickMenu（簡易予定設定メニュー）', () => {
 
     wrapper.unmount()
   })
+
+  it('クイック操作の完了日時確定中に別タブで実績日時が設定された場合、上書きせず再確認を要求し最新の実績日時（秒・ミリ秒含む）を保持する', async () => {
+    const { updateItem } = await import('~/utils/db')
+    const todo = createDateTimeTodo({
+      id: 'quick-completed-at-exec-race',
+      title: 'クイック完了日時競合',
+      is_completed: true,
+      executed_at: null,
+    })
+    await addItem(todo)
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+
+    const wrapper = await mountSuspended(TodoScheduleQuickMenu, {
+      props: { show: true, item: todo },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // 「予定を解除」→ 完了日時確認パネルへ遷移（確認開始スナップショット: isCompleted=true, executedAtMs=null）
+    const clearBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('予定を解除'))!
+    clearBtn.click()
+    await nextTick()
+
+    const dateInput = document.body.querySelector<HTMLInputElement>('input[type="date"]')!
+    const timeInput = document.body.querySelector<HTMLInputElement>('input[type="time"]')!
+    dateInput.value = '2026-12-14'
+    dateInput.dispatchEvent(new Event('input'))
+    timeInput.value = '20:00'
+    timeInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // 確定直前に別タブが実績日時（秒・ミリ秒あり）を設定
+    const concurrentExec = new Date(2026, 11, 14, 15, 30, 45, 678)
+    await updateItem('quick-completed-at-exec-race', { executed_at: concurrentExec })
+
+    // 確定を押しても別タブの実績日時を上書きせず再確認を要求してメニューへ戻る
+    const submitBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('完了日時を確定して予定を解除'))!
+    submitBtn.click()
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('他のタブで実行日時が設定されたため')
+    })
+
+    const protectedItem = await getItemById('quick-completed-at-exec-race')
+    expect(protectedItem?.schedule_mode).toBe('datetime')
+    expect(protectedItem?.executed_at?.getTime()).toBe(concurrentExec.getTime())
+
+    // メニューから改めて「予定を解除」を実行すると、別タブの実績日時を秒・ミリ秒ごと保持して解除される
+    const clearAgainBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('予定を解除'))!
+    clearAgainBtn.click()
+
+    await vi.waitFor(async () => {
+      const updated = await getItemById('quick-completed-at-exec-race')
+      expect(updated?.schedule_mode).toBe('none')
+      expect(updated?.is_completed).toBe(true)
+      expect(updated?.executed_at?.getTime()).toBe(concurrentExec.getTime())
+    })
+
+    wrapper.unmount()
+  })
+
+  it('クイック操作の完了日時確定中に別タブで未完了へ変更された場合、上書きせず再確認を要求する', async () => {
+    const { updateItem } = await import('~/utils/db')
+    const todo = createDateOnlyTodo({
+      id: 'quick-completed-at-status-race',
+      title: 'クイック完了状態競合',
+      is_completed: true,
+      executed_at: null,
+    })
+    await addItem(todo)
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+
+    const wrapper = await mountSuspended(TodoScheduleQuickMenu, {
+      props: { show: true, item: todo },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const clearBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('予定を解除'))!
+    clearBtn.click()
+    await nextTick()
+
+    const dateInput = document.body.querySelector<HTMLInputElement>('input[type="date"]')!
+    const timeInput = document.body.querySelector<HTMLInputElement>('input[type="time"]')!
+    dateInput.value = '2026-12-14'
+    dateInput.dispatchEvent(new Event('input'))
+    timeInput.value = '21:15'
+    timeInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // 確定直前に別タブが未完了へ戻した
+    await updateItem('quick-completed-at-status-race', { is_completed: false })
+
+    const submitBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('完了日時を確定して予定を解除'))!
+    submitBtn.click()
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('他のタブでアイテムの状態が変更されました')
+    })
+
+    const protectedItem = await getItemById('quick-completed-at-status-race')
+    expect(protectedItem?.schedule_mode).toBe('date')
+    expect(protectedItem?.is_completed).toBe(false)
+    expect(protectedItem?.executed_at).toBeNull()
+
+    // メニューから改めて「予定を解除」すると未完了・日時なしとして解除される
+    const clearAgainBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('予定を解除'))!
+    clearAgainBtn.click()
+
+    await vi.waitFor(async () => {
+      const updated = await getItemById('quick-completed-at-status-race')
+      expect(updated?.schedule_mode).toBe('none')
+      expect(updated?.is_completed).toBe(false)
+      expect(updated?.executed_at).toBeNull()
+    })
+
+    wrapper.unmount()
+  })
 })

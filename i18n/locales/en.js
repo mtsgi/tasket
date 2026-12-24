@@ -1036,4 +1036,6 @@ export default {
     'This item was updated in another tab. Please review the latest state and try again.',
   '他のタブで実行日時が変更されたため、最新の実行日時を確認して再度承認してください':
     'The execution timestamp was updated in another tab. Please review the latest timestamp and confirm again.',
+  '他のタブで実行日時が設定されたため、最新の内容を確認して再度操作してください':
+    'The execution timestamp was set in another tab. Please review the latest state and try again.',
 }

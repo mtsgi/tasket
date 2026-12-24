@@ -146,12 +146,22 @@ export interface ExecutedAtClearConfirmation {
   isCompleted: boolean
 }
 
+/** 完了済み TODO（executed_at: null）の予定解除に伴う完了日時確定の確認スナップショット */
+export interface CompletedAtConfirmation {
+  /** 確認開始時点の実績日時エポックミリ秒（null のまま変わっていないことを検証） */
+  executedAtMs: number | null
+  /** 確認開始時点の完了状態（完了済みのまま変わっていないことを検証） */
+  isCompleted: boolean
+}
+
 /** TODO カード簡易メニュー等からの予定状態遷移インテント */
 export type TodoScheduleIntent
   = | {
     schedule_mode: 'none'
     /** 完了済みかつ既存 executed_at が null の場合に利用者が明示確定した完了日時 */
     completedAt?: Date
+    /** 完了日時確定の確認開始時点における状態スナップショット */
+    completedAtConfirmation?: CompletedAtConfirmation
     /** 未完了かつ既存 executed_at が非 null の場合に利用者が明示承認した削除確認スナップショット */
     clearExecutedAtConfirmation?: ExecutedAtClearConfirmation
   }
@@ -182,6 +192,8 @@ export interface ItemEditPayload {
   /** 実績日時を明示的に編集またはクリアした場合のみ指定（未編集時は省略し元の値・秒・ミリ秒を保持） */
   executed_at?: Date | null
   hasExecutedAtChange?: boolean
+  /** 完了済み TODO（executed_at: null）の予定解除に伴う完了日時確定の確認開始時スナップショット */
+  completedAtConfirmation?: CompletedAtConfirmation
   /** 未完了 TODO の実績日時を日時なし変更時にクリアする明示確認スナップショット */
   clearExecutedAtConfirmation?: ExecutedAtClearConfirmation
   notes?: string

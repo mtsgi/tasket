@@ -6,13 +6,14 @@
  * - 未完了（手動実行日時あり）の予定解除では暗黙消去を行わず明示確認を必須化
  * - 食事ログ付き TODO の予定解除はブロックし、暗黙に削除しない
  */
-import type { ExecutedAtClearConfirmation, Item, TodoScheduleIntent } from '~/types/item'
+import type { CompletedAtConfirmation, ExecutedAtClearConfirmation, Item, TodoScheduleIntent } from '~/types/item'
 import { useItemsStore } from '~/stores/items'
 import { useSettingsStore } from '~/stores/settings'
 import { useEffectiveToday } from '~/composables/useEffectiveToday'
 import { formatDate, formatDateTime, formatDisplayDate, formatTime, getEffectiveDateForTime } from '~/utils/dateHelpers'
 import {
   buildScheduledDateTimeExplicit,
+  createCompletedAtConfirmation,
   createExecutedAtClearConfirmation,
   hasMealLog,
   ItemScheduleError,
@@ -42,6 +43,7 @@ const selectedTime = ref('12:00')
 const completedDate = ref('')
 const completedTime = ref('')
 const existingExecutedAtLabel = ref('')
+const pendingCompletedAtConfirmation = ref<CompletedAtConfirmation | null>(null)
 const pendingClearConfirmation = ref<ExecutedAtClearConfirmation | null>(null)
 const errorMessage = ref('')
 const isSubmitting = ref(false)
@@ -67,6 +69,7 @@ watch(() => props.show, (open) => {
   if (!open) return
   activePanel.value = 'menu'
   errorMessage.value = ''
+  pendingCompletedAtConfirmation.value = null
   pendingClearConfirmation.value = null
   const target = currentItem.value
   if (target.schedule_mode === 'date') {
@@ -111,7 +114,9 @@ async function executeTransition(intent: TodoScheduleIntent) {
   catch (error) {
     if (error instanceof ItemScheduleTransitionError) {
       if (error.code === 'NEEDS_COMPLETED_AT') {
+        const latest = error.latestItem ?? currentItem.value
         pendingClearConfirmation.value = null
+        pendingCompletedAtConfirmation.value = createCompletedAtConfirmation(latest.executed_at, latest.is_completed)
         prefillCompletedAt(error.suggestedExecutedAt ?? new Date())
         activePanel.value = 'confirm-completed-at'
         errorMessage.value = t(error.i18nKey)
@@ -120,6 +125,7 @@ async function executeTransition(intent: TodoScheduleIntent) {
       if (error.code === 'NEEDS_CLEAR_EXECUTED_AT_CONFIRMATION') {
         const latest = error.latestItem ?? currentItem.value
         const targetExecutedAt = error.existingExecutedAt ?? latest.executed_at
+        pendingCompletedAtConfirmation.value = null
         if (targetExecutedAt) {
           existingExecutedAtLabel.value = formatDateTime(targetExecutedAt)
           pendingClearConfirmation.value = createExecutedAtClearConfirmation(targetExecutedAt, latest.is_completed)
@@ -133,6 +139,7 @@ async function executeTransition(intent: TodoScheduleIntent) {
         return
       }
       if (error.code === 'CONCURRENT_STATE_CHANGED') {
+        pendingCompletedAtConfirmation.value = null
         pendingClearConfirmation.value = null
         activePanel.value = 'menu'
         errorMessage.value = t(error.i18nKey)
@@ -180,11 +187,16 @@ async function handleClearScheduleRequest() {
   }
   if (plan.status === 'needs_completed_at') {
     pendingClearConfirmation.value = null
+    pendingCompletedAtConfirmation.value = createCompletedAtConfirmation(
+      plan.latestItem.executed_at,
+      plan.latestItem.is_completed,
+    )
     prefillCompletedAt(plan.suggestedExecutedAt)
     activePanel.value = 'confirm-completed-at'
     return
   }
   if (plan.status === 'needs_clear_executed_at_confirmation') {
+    pendingCompletedAtConfirmation.value = null
     existingExecutedAtLabel.value = formatDateTime(plan.existingExecutedAt)
     pendingClearConfirmation.value = createExecutedAtClearConfirmation(
       plan.existingExecutedAt,
@@ -201,10 +213,15 @@ async function handleConfirmCompletedAtAndClear() {
     errorMessage.value = t('完了日時を指定してください')
     return
   }
+  if (!pendingCompletedAtConfirmation.value) {
+    activePanel.value = 'menu'
+    return
+  }
   const completedAt = buildScheduledDateTimeExplicit(completedDate.value, completedTime.value)
   await executeTransition({
     schedule_mode: 'none',
     completedAt,
+    completedAtConfirmation: pendingCompletedAtConfirmation.value,
   })
 }
 
@@ -221,6 +238,7 @@ async function handleConfirmClearExecutedAt() {
 
 function handleBackToMenu() {
   errorMessage.value = ''
+  pendingCompletedAtConfirmation.value = null
   pendingClearConfirmation.value = null
   activePanel.value = 'menu'
 }

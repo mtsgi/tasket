@@ -402,4 +402,122 @@ describe('ItemEditModal（3状態予定編集と状態遷移ルール）', () =>
     expect(getItemAggregationDate(afterUnschedule!, 0)).toBe('2026-12-12')
     wrapper2.unmount()
   })
+
+  it('完了済み TODO（executed_at: null）の完了日時確定中に別タブで実績日時が設定された場合、上書きせず再確認を要求し最新の実績日時（秒・ミリ秒含む）を保持する', async () => {
+    const { updateItem } = await import('~/utils/db')
+    const todo = createDateTimeTodo({
+      id: 'edit-completed-at-exec-race',
+      title: '完了日時競合タスク',
+      is_completed: true,
+      executed_at: null,
+    })
+    await addItem(todo)
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: todo },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // 「日時なし」へ切替（確認開始スナップショット: isCompleted=true, executedAtMs=null）
+    const noneBtn = Array.from(document.body.querySelectorAll('.mode-btn')).find(b => b.textContent?.includes('日時なし')) as HTMLButtonElement
+    noneBtn.click()
+    await nextTick()
+
+    const execDateInput = document.body.querySelector<HTMLInputElement>('#edit-completed-date')!
+    const execTimeInput = document.body.querySelector<HTMLInputElement>('#edit-completed-time')!
+    execDateInput.value = '2026-12-14'
+    execDateInput.dispatchEvent(new Event('input'))
+    execTimeInput.value = '18:00'
+    execTimeInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // 送信直前に別タブが実績日時（秒・ミリ秒あり）を設定
+    const concurrentExec = new Date(2026, 11, 14, 15, 30, 45, 678)
+    await updateItem('edit-completed-at-exec-race', { executed_at: concurrentExec })
+
+    // 送信しても別タブの実績日時を上書きせず再確認を要求する
+    const form = document.body.querySelector<HTMLFormElement>('form')!
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('他のタブで実行日時が設定されたため')
+    })
+
+    const afterConflict = await getItemById('edit-completed-at-exec-race')
+    expect(afterConflict?.schedule_mode).toBe('datetime')
+    expect(afterConflict?.executed_at?.getTime()).toBe(concurrentExec.getTime())
+    // フォームにも最新の実績日時（15:30）が反映されている
+    expect(document.body.querySelector<HTMLInputElement>('#edit-completed-time')?.value).toBe('15:30')
+
+    // 最新の内容を確認して再度保存すると、別タブの実績日時を秒・ミリ秒ごと保持して予定解除される
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await vi.waitFor(async () => {
+      const saved = await getItemById('edit-completed-at-exec-race')
+      expect(saved?.schedule_mode).toBe('none')
+      expect(saved?.is_completed).toBe(true)
+      expect(saved?.executed_at?.getTime()).toBe(concurrentExec.getTime())
+    })
+
+    wrapper.unmount()
+  })
+
+  it('完了済み TODO（executed_at: null）の完了日時確定中に別タブで未完了へ変更された場合、上書きせず再確認を要求する', async () => {
+    const { updateItem } = await import('~/utils/db')
+    const todo = createDateOnlyTodo({
+      id: 'edit-completed-at-status-race',
+      title: '完了状態競合タスク',
+      is_completed: true,
+      executed_at: null,
+    })
+    await addItem(todo)
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: todo },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const noneBtn = Array.from(document.body.querySelectorAll('.mode-btn')).find(b => b.textContent?.includes('日時なし')) as HTMLButtonElement
+    noneBtn.click()
+    await nextTick()
+
+    const execDateInput = document.body.querySelector<HTMLInputElement>('#edit-completed-date')!
+    const execTimeInput = document.body.querySelector<HTMLInputElement>('#edit-completed-time')!
+    execDateInput.value = '2026-12-14'
+    execDateInput.dispatchEvent(new Event('input'))
+    execTimeInput.value = '19:00'
+    execTimeInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // 送信直前に別タブが未完了へ戻した
+    await updateItem('edit-completed-at-status-race', { is_completed: false })
+
+    const form = document.body.querySelector<HTMLFormElement>('form')!
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('他のタブでアイテムの状態が変更されました')
+    })
+
+    const afterConflict = await getItemById('edit-completed-at-status-race')
+    expect(afterConflict?.schedule_mode).toBe('date')
+    expect(afterConflict?.is_completed).toBe(false)
+    expect(afterConflict?.executed_at).toBeNull()
+
+    // 最新状態を確認して再度保存すると、未完了・日時なし（executed_at: null）として保存される
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await vi.waitFor(async () => {
+      const saved = await getItemById('edit-completed-at-status-race')
+      expect(saved?.schedule_mode).toBe('none')
+      expect(saved?.is_completed).toBe(false)
+      expect(saved?.executed_at).toBeNull()
+    })
+
+    wrapper.unmount()
+  })
 })
