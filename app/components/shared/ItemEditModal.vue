@@ -28,6 +28,11 @@ import {
   ItemScheduleError,
   ItemScheduleTransitionError,
 } from '~/utils/itemSchedule'
+import {
+  isEnterSubmitEvent,
+  isPostCompositionEnterEvent,
+  submitFormElement,
+} from '~/utils/keyboard'
 
 const props = defineProps<{
   item: Item
@@ -142,6 +147,8 @@ const showPhotoGallery = ref(false)
 const showCalculator = ref(false)
 
 const isSubmitting = ref(false)
+const editFormId = useId()
+const formRef = ref<HTMLFormElement | null>(null)
 
 // 食事ログ＋日時なしの矛盾チェック（暗黙削除せず警告で日付指定を促す）
 const hasMealLogScheduleConflict = computed(() =>
@@ -279,12 +286,38 @@ function selectType(newType: ItemType) {
 }
 
 /**
+ * タイトル・金額入力欄での Enter キー確定処理
+ */
+function handleEnterSubmit(event: KeyboardEvent) {
+  if (showCalculator.value || showPhotoGallery.value) return
+  if (isPostCompositionEnterEvent(event)) {
+    event.preventDefault()
+    return
+  }
+  if (!isEnterSubmitEvent(event)) return
+  event.preventDefault()
+  if (isSubmitting.value || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
+  submitFormElement(formRef.value, handleSubmit)
+}
+
+/**
  * フォーム送信処理（開始時スナップショットとの差分のみを部分更新ペイロードとして単一 TX で適用）
  */
 async function handleSubmit() {
-  if (!title.value.trim() || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
+  if (
+    isSubmitting.value
+    || showCalculator.value
+    || showPhotoGallery.value
+    || !title.value.trim()
+    || isMealAiBusy.value
+    || hasMealLogScheduleConflict.value
+  ) return
   if (needsClearExecutedConfirmation.value && !confirmClearExecutedAt.value) {
     scheduleError.value = t('実行日時のクリアに同意してから保存してください')
+    return
+  }
+  if (showCompletedDateTimeInput.value && (!executedDate.value || !executedTime.value)) {
+    scheduleError.value = t('完了日時を指定してください')
     return
   }
 
@@ -600,6 +633,8 @@ function applyCalculatedAmount(value: number) {
     @close="emit('close')"
   >
     <form
+      :id="editFormId"
+      ref="formRef"
       class="edit-form"
       @submit.prevent="handleSubmit"
     >
@@ -824,7 +859,9 @@ function applyCalculatedAmount(value: number) {
           v-model="title"
           :suggestions="autocompleteSuggestions"
           :placeholder="$t('アイテム名を入力')"
+          enterkeyhint="done"
           required
+          @enter="handleEnterSubmit"
         />
       </div>
 
@@ -1058,6 +1095,8 @@ function applyCalculatedAmount(value: number) {
             :min="0"
             :placeholder="$t('金額を入力')"
             :disabled="type === 'todo'"
+            enterkeyhint="done"
+            @keydown="handleEnterSubmit"
           />
           <UiButton
             variant="secondary"
@@ -1087,9 +1126,10 @@ function applyCalculatedAmount(value: number) {
         {{ $t('キャンセル') }}
       </UiButton>
       <UiButton
+        type="submit"
+        :form="editFormId"
         variant="primary"
         :disabled="isSubmitting || isMealAiBusy || !title.trim() || hasMealLogScheduleConflict || (needsClearExecutedConfirmation && !confirmClearExecutedAt) || (showCompletedDateTimeInput && (!executedDate || !executedTime))"
-        @click="handleSubmit"
       >
         <Icon name="mdi:content-save" />
         {{ $t('保存') }}

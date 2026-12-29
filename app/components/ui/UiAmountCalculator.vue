@@ -3,6 +3,7 @@
  * 金額入力向けの簡易電卓モーダル
  */
 import { backspaceCalculatorExpression, evaluateCalculatorExpression } from '~/utils/calculator'
+import { isImeComposingEvent } from '~/utils/keyboard'
 
 const props = defineProps<{
   show: boolean
@@ -80,6 +81,9 @@ function handleKeydown(event: KeyboardEvent) {
   if (!props.show)
     return
 
+  if (isImeComposingEvent(event))
+    return
+
   const key = event.key
 
   if (key === 'Escape') {
@@ -89,6 +93,7 @@ function handleKeydown(event: KeyboardEvent) {
 
   if (key === 'Enter') {
     event.preventDefault()
+    event.stopPropagation()
     calculate()
     return
   }

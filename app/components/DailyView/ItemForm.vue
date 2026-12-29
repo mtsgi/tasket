@@ -16,6 +16,11 @@ import {
   getEffectiveToday,
   ItemScheduleError,
 } from '~/utils/itemSchedule'
+import {
+  isEnterSubmitEvent,
+  isPostCompositionEnterEvent,
+  submitFormElement,
+} from '~/utils/keyboard'
 
 const props = withDefaults(defineProps<{
   date?: string
@@ -80,6 +85,7 @@ const showPhotoGallery = ref(false)
 const showCalculator = ref(false)
 
 const isSubmitting = ref(false)
+const formRef = ref<HTMLFormElement | null>(null)
 
 // プリセット選択のドロップダウン表示状態
 const showPresetDropdown = ref(false)
@@ -262,12 +268,34 @@ function applyCalculatedAmount(value: number) {
 }
 
 /**
+ * アイテム名・金額入力欄での Enter キー確定処理
+ */
+function handleEnterSubmit(event: KeyboardEvent) {
+  if (showCalculator.value || showPhotoGallery.value) return
+  if (isPostCompositionEnterEvent(event)) {
+    event.preventDefault()
+    return
+  }
+  if (!isEnterSubmitEvent(event)) return
+  event.preventDefault()
+  if (isSubmitting.value || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
+  submitFormElement(formRef.value, handleSubmit)
+}
+
+/**
  * フォーム送信処理
  * 入力データからアイテムを作成し、ストアに追加
  * 注：作成後、種別・予定モード・時刻はリセットしない（連続入力に便利）
  */
 async function handleSubmit() {
-  if (!title.value.trim() || isMealAiBusy.value || hasMealLogScheduleConflict.value) return
+  if (
+    isSubmitting.value
+    || showCalculator.value
+    || showPhotoGallery.value
+    || !title.value.trim()
+    || isMealAiBusy.value
+    || hasMealLogScheduleConflict.value
+  ) return
 
   isSubmitting.value = true
   try {
@@ -364,7 +392,10 @@ async function handleSubmit() {
       <Icon name="mdi:plus-circle-outline" />
       {{ todoOnly ? $t('新規TODO') : $t('新規アイテム') }}
     </h2>
-    <form @submit.prevent="handleSubmit">
+    <form
+      ref="formRef"
+      @submit.prevent="handleSubmit"
+    >
       <!-- プリセット選択 -->
       <div
         v-if="presetsStore.presets.length > 0"
@@ -563,7 +594,9 @@ async function handleSubmit() {
           v-model="title"
           :suggestions="autocompleteSuggestions"
           :placeholder="$t('アイテム名を入力')"
+          enterkeyhint="done"
           required
+          @enter="handleEnterSubmit"
         />
       </div>
 
@@ -796,6 +829,8 @@ async function handleSubmit() {
             type="number"
             :min="0"
             :placeholder="$t('金額を入力')"
+            enterkeyhint="done"
+            @keydown="handleEnterSubmit"
           />
           <UiButton
             variant="secondary"
