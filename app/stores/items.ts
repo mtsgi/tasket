@@ -17,6 +17,7 @@ import type {
 } from '~/types/item'
 import {
   addItem,
+  bulkRenameItemTitlesInDB,
   deleteItem,
   getAllItems,
   toggleItemCompleteInDB,
@@ -25,6 +26,11 @@ import {
   updateItem,
   updateItemWithEditInDB,
 } from '~/utils/db'
+import {
+  getUniqueItemTitles,
+  type BulkRenameItemTitlesOptions,
+  type TitleRenameScope,
+} from '~/utils/titleNormalization'
 import {
   compareCompletedUnscheduledTodos,
   compareDailyTimelineItems,
@@ -298,6 +304,15 @@ export const useItemsStore = defineStore('items', {
     },
 
     /**
+     * 表記揺れ修正ツール用の種別スコープ別一意タイトル一覧（出現回数降順・最新日時降順）
+     */
+    getUniqueItemTitlesByScope: (state) => {
+      return (scope: TitleRenameScope = 'all'): string[] => {
+        return getUniqueItemTitles(state.items, scope)
+      }
+    },
+
+    /**
      * キーワードでアイテムを検索
      * @param keyword - 検索キーワード
      * @param type - アイテムタイプでフィルタ（省略可）
@@ -557,6 +572,19 @@ export const useItemsStore = defineStore('items', {
       if (index !== -1) {
         this.items.splice(index, 1)
       }
+    },
+
+    /**
+     * 指定タイトル・種別スコープに一致するアイテムのタイトルを一括変更する
+     * IndexedDB の単一書き込みトランザクションで原子的に更新し、成功した最新レコードをストアへ即時同期する
+     */
+    async bulkRenameTitles(options: BulkRenameItemTitlesOptions) {
+      const result = await bulkRenameItemTitlesInDB(options)
+      bumpFetchGeneration(this)
+      for (const updatedItem of result.updatedItems) {
+        this.syncLocalItem(updatedItem)
+      }
+      return result
     },
   },
 })

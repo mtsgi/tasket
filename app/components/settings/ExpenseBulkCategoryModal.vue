@@ -3,7 +3,7 @@ import ExpenseCategorySelect from '~/components/shared/ExpenseCategorySelect.vue
 import { bulkCategorizeExpenses, getBulkCategoryTargets } from '~/utils/expenseCategoryDb'
 import { categoryName, ExpenseCategoryError } from '~/utils/expenseCategories'
 
-const props = defineProps<{ initialTitle?: string }>()
+const props = defineProps<{ initialTitle?: string, nested?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const settings = useSettingsStore()
@@ -64,6 +64,7 @@ async function apply() {
   <UiModal
     show
     :dark="settings.darkMode"
+    :nested="props.nested"
     :title="t('支出の一括分類')"
     @close="!busy && emit('close')"
   >

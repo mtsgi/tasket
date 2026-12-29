@@ -21,6 +21,13 @@ vi.mock('~/utils/db', () => ({
   toggleItemImportantInDB: vi.fn().mockResolvedValue(undefined),
   transitionTodoScheduleInDB: vi.fn().mockResolvedValue(undefined),
   updateItemWithEditInDB: vi.fn().mockResolvedValue(undefined),
+  bulkRenameItemTitlesInDB: vi.fn().mockResolvedValue({
+    updatedCount: 0,
+    sourceTitle: '',
+    targetTitle: '',
+    scope: 'all',
+    updatedItems: [],
+  }),
   deleteItem: vi.fn().mockResolvedValue(undefined),
   getItemsByDateRange: vi.fn().mockResolvedValue([]),
   getUnscheduledTodosFromDB: vi.fn().mockResolvedValue([]),

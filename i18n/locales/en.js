@@ -1038,4 +1038,35 @@ export default {
     'The execution timestamp was updated in another tab. Please review the latest timestamp and confirm again.',
   '他のタブで実行日時が設定されたため、最新の内容を確認して再度操作してください':
     'The execution timestamp was set in another tab. Please review the latest state and try again.',
+
+  // Title Normalization Tool
+  '表記揺れ修正ツール': 'Title Normalization Tool',
+  '表記揺れ修正': 'Normalize Titles',
+  'アイテムのタイトル表記揺れを一括で統一できます。支出ランキングの分散解消やカテゴリ自動補完の精度向上に役立ちます。':
+    'Unify inconsistent item titles in bulk to keep expense rankings accurate and improve category auto-completion.',
+  '対象種別': 'Target Type',
+  '修正対象タイトル': 'Title to Replace',
+  '修正後タイトル': 'New Title',
+  '変更前のタイトルを入力・選択': 'Enter or select the title to replace',
+  '統一後のタイトルを入力・選択': 'Enter or select the new title',
+  'タイトルを入れ替える': 'Swap titles',
+  '変更対象: {count}件': 'Matching items: {count}',
+  '既存の該当件数: {count}件': 'Existing items with new title: {count}',
+  '統合後の合計: {count}件': 'Total after merge: {count}',
+  '修正対象と修正後に同じタイトルが指定されています': 'The new title is the same as the title to replace',
+  '修正対象のタイトルを入力してください': 'Please enter a title to replace',
+  '修正後のタイトルを入力してください': 'Please enter a new title',
+  '金額・支出カテゴリ・メモ・写真・予定日時などの既存データはすべて保持されます':
+    'All existing fields (amounts, expense categories, notes, photos, schedules) will be preserved',
+  '統合後の支出に複数のカテゴリまたは未分類が混在します。カテゴリを揃えたい場合は「支出の一括分類」をご利用ください。':
+    'Merged expenses have mixed or uncategorized categories. Use "Bulk Categorize Expenses" to unify them.',
+  '「{title}」のカテゴリを一括分類': 'Bulk categorize "{title}"',
+  'タイトル一括変更の確認': 'Confirm Bulk Title Rename',
+  '{count}件のタイトルを「{from}」→「{to}」に変更しますか？': 'Rename {count} item(s) from "{from}" to "{to}"?',
+  'この操作は取り消せません。対象種別: {scope}': 'This action cannot be undone. Target type: {scope}',
+  '一括変更を実行': 'Apply Rename',
+  '変更中...': 'Updating...',
+  '{count}件のタイトルを「{from}」から「{to}」に変更しました': 'Renamed {count} item(s) from "{from}" to "{to}"',
+  'タイトルの一括変更に失敗しました': 'Failed to rename titles',
+  '変更対象のアイテムが見つかりません': 'No matching items found',
 }
