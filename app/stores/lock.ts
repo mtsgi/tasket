@@ -4,6 +4,15 @@
  */
 import { defineStore } from 'pinia'
 import { getAppSettings, saveAppSettings } from '~/utils/db'
+import {
+  disableAndroidBiometric as disableNativeAndroidBiometric,
+  enableAndroidBiometric as enableNativeAndroidBiometric,
+  getAndroidBiometricStatus,
+  isAndroidBiometricSupportedPlatform,
+  type AndroidBiometricStatusResult,
+  type BiometricAuthActionResult,
+  type BiometricPromptOptions,
+} from '~/utils/biometricAuth'
 
 /**
  * PINコードをSHA-256でハッシュ化
@@ -19,8 +28,8 @@ async function hashPin(pin: string): Promise<string> {
 export interface LockSettings {
   enabled: boolean // ロック機能の有効/無効
   pinHash: string | null // PINコードのハッシュ値
-  biometricEnabled: boolean // 生体認証の有効/無効
-  biometricCredentialId: string | null // 生体認証のクレデンシャルID（Base64エンコード）
+  biometricEnabled: boolean // 生体認証の有効/無効（Web/PWA WebAuthn用）
+  biometricCredentialId: string | null // 生体認証のクレデンシャルID（Web/PWA WebAuthn用・Base64エンコード）
   maxAttempts: number // 最大試行回数
   lockTimeout: number // ロック解除後の再ロックタイムアウト（ミリ秒、0の場合は無効）
 }
@@ -30,13 +39,23 @@ export const useLockStore = defineStore('lock', {
    * ストアの状態
    */
   state: () => ({
-    // ロック設定
+    // ロック設定（IndexedDB永続化対象）
     enabled: false,
     pinHash: null as string | null,
     biometricEnabled: false,
     biometricCredentialId: null as string | null,
     maxAttempts: 5,
     lockTimeout: 0, // デフォルトは即座にロック
+
+    // Androidネイティブ生体認証の実行時状態（ネイティブSharedPreferencesと同期、IndexedDBには保存しない）
+    androidBiometricEnabled: false,
+    androidBiometricStatus: {
+      available: false,
+      status: 'unavailable',
+      enabled: false,
+      autoDisabled: false,
+      platform: 'web',
+    } as AndroidBiometricStatusResult,
 
     // 実行時状態
     isLocked: true, // ロック状態（初期状態はロック）
@@ -53,6 +72,15 @@ export const useLockStore = defineStore('lock', {
      */
     isLockConfigured(): boolean {
       return this.enabled && this.pinHash !== null
+    },
+
+    /**
+     * 現在の実行環境（Androidネイティブ / Web）で生体認証が有効か
+     */
+    isBiometricEnabledForCurrentPlatform(): boolean {
+      return isAndroidBiometricSupportedPlatform()
+        ? this.androidBiometricEnabled
+        : this.biometricEnabled
     },
 
     /**
@@ -84,6 +112,26 @@ export const useLockStore = defineStore('lock', {
    */
   actions: {
     /**
+     * Androidネイティブの生体認証ステータスを端末から再取得して同期する
+     */
+    async refreshAndroidBiometricStatus(): Promise<AndroidBiometricStatusResult> {
+      const status = await getAndroidBiometricStatus()
+      if (!this.isLockConfigured && status.enabled) {
+        await disableNativeAndroidBiometric()
+        const normalized: AndroidBiometricStatusResult = {
+          ...status,
+          enabled: false,
+        }
+        this.androidBiometricStatus = normalized
+        this.androidBiometricEnabled = false
+        return normalized
+      }
+      this.androidBiometricStatus = status
+      this.androidBiometricEnabled = this.isLockConfigured && status.available && status.enabled
+      return status
+    },
+
+    /**
      * 設定をIndexedDBから読み込む
      */
     async loadSettings() {
@@ -99,6 +147,14 @@ export const useLockStore = defineStore('lock', {
 
           // ロック機能が有効な場合は初期状態をロックにする
           this.isLocked = this.isLockConfigured
+        }
+
+        if (isAndroidBiometricSupportedPlatform()) {
+          if (!this.isLockConfigured) {
+            await disableNativeAndroidBiometric()
+            this.androidBiometricEnabled = false
+          }
+          await this.refreshAndroidBiometricStatus()
         }
       }
       catch (e) {
@@ -241,7 +297,7 @@ export const useLockStore = defineStore('lock', {
     },
 
     /**
-     * 生体認証の登録を解除
+     * 生体認証の登録を解除（Web/PWA WebAuthn用）
      */
     async clearBiometricCredential() {
       this.biometricCredentialId = null
@@ -250,14 +306,77 @@ export const useLockStore = defineStore('lock', {
     },
 
     /**
-     * PINコードをリセット（ロック機能を無効化）
+     * Androidネイティブ生体認証を有効化（本人認証成功時のみ有効化）
+     */
+    async enableAndroidBiometric(options: BiometricPromptOptions = {}): Promise<BiometricAuthActionResult> {
+      if (!this.isLockConfigured) {
+        return {
+          ok: false,
+          errorCode: 'UNAVAILABLE',
+          isCancel: false,
+          autoDisabled: false,
+        }
+      }
+
+      const result = await enableNativeAndroidBiometric(options)
+      if (result.ok) {
+        this.androidBiometricEnabled = true
+        this.androidBiometricStatus = {
+          available: true,
+          status: 'available',
+          enabled: true,
+          autoDisabled: false,
+          platform: 'android',
+        }
+      }
+      else {
+        this.androidBiometricEnabled = false
+        if (result.autoDisabled) {
+          this.androidBiometricStatus = {
+            ...this.androidBiometricStatus,
+            available: false,
+            enabled: false,
+            autoDisabled: true,
+          }
+        }
+      }
+      return result
+    },
+
+    /**
+     * Androidネイティブ生体認証を無効化
+     */
+    async disableAndroidBiometric(): Promise<void> {
+      this.androidBiometricEnabled = false
+      this.androidBiometricStatus = {
+        ...this.androidBiometricStatus,
+        enabled: false,
+        autoDisabled: false,
+      }
+      await disableNativeAndroidBiometric()
+    },
+
+    /**
+     * バックアップ復元後に同一端末を含めて生体認証状態を常に無効化へ同期する
+     */
+    async syncBiometricDisabledAfterRestore(): Promise<void> {
+      this.biometricEnabled = false
+      this.biometricCredentialId = null
+      await this.disableAndroidBiometric()
+    },
+
+    /**
+     * PINコードをリセット（ロック機能と生体認証をすべて無効化）
      */
     async resetPin() {
       this.pinHash = null
       this.enabled = false
+      this.biometricEnabled = false
+      this.biometricCredentialId = null
       this.isLocked = false
       this.failedAttempts = 0
       await this.saveSettings()
+      await this.disableAndroidBiometric()
     },
 
     /**

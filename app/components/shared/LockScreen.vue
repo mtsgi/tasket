@@ -1,10 +1,14 @@
 <script setup lang="ts">
 /**
  * ロック画面コンポーネント
- * PINコード入力と生体認証によるアプリのロック解除UI
+ * PINコード入力と生体認証（Android BiometricPrompt / Web WebAuthn）によるアプリのロック解除UI
  */
 import { useLockStore } from '~/stores/lock'
 import PinInput from '~/components/shared/PinInput.vue'
+import {
+  authenticateAndroidBiometric,
+  isAndroidBiometricSupportedPlatform,
+} from '~/utils/biometricAuth'
 
 const lockStore = useLockStore()
 const pinInputRef = ref<InstanceType<typeof PinInput> | null>(null)
@@ -15,6 +19,28 @@ const errorMessage = ref<string>('')
 const isVerifying = ref(false)
 const showError = ref(false)
 const isBiometricAvailable = ref(false)
+const hasAutoPrompted = ref(false)
+let errorClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearErrorTimer() {
+  if (errorClearTimer !== null) {
+    clearTimeout(errorClearTimer)
+    errorClearTimer = null
+  }
+}
+
+function setErrorMessage(message: string, autoClearMs?: number) {
+  clearErrorTimer()
+  errorMessage.value = message
+  showError.value = true
+  if (autoClearMs && autoClearMs > 0) {
+    errorClearTimer = setTimeout(() => {
+      showError.value = false
+      errorMessage.value = ''
+      errorClearTimer = null
+    }, autoClearMs)
+  }
+}
 
 /**
  * PINコード入力完了時の処理
@@ -22,6 +48,7 @@ const isBiometricAvailable = ref(false)
 async function handlePinComplete(pin: string) {
   if (isVerifying.value) return
 
+  clearErrorTimer()
   isVerifying.value = true
   errorMessage.value = ''
   showError.value = false
@@ -51,10 +78,87 @@ async function handlePinComplete(pin: string) {
 }
 
 /**
- * 生体認証を試行
+ * Android ネイティブ生体認証を試行
+ */
+async function tryAndroidBiometric() {
+  if (!isBiometricAvailable.value || isVerifying.value || !lockStore.canAttempt) return
+
+  clearErrorTimer()
+  isVerifying.value = true
+
+  try {
+    const result = await authenticateAndroidBiometric({
+      title: 'Tasket',
+      subtitle: t('指紋認証・顔認証でTasketのロックを解除'),
+      negativeButtonText: t('PINコードを使用'),
+    })
+
+    if (result.ok) {
+      errorMessage.value = ''
+      showError.value = false
+      lockStore.unlock()
+      return
+    }
+
+    // ユーザーキャンセル・NegativeButton（「PINコードを使用」）はエラー表示せず静かにPIN入力へ戻す
+    if (result.isCancel) {
+      return
+    }
+
+    if (result.autoDisabled) {
+      lockStore.androidBiometricEnabled = false
+      lockStore.androidBiometricStatus = {
+        ...lockStore.androidBiometricStatus,
+        available: false,
+        enabled: false,
+        autoDisabled: true,
+      }
+      isBiometricAvailable.value = false
+      setErrorMessage(t('端末の生体認証設定が変更されたため、生体認証を無効化しました。PINコードで解除してください'))
+      return
+    }
+
+    if (result.errorCode === 'LOCKOUT') {
+      setErrorMessage(t('生体認証が一時的にロックされました。しばらく待つか、PINコードで解除してください'))
+      return
+    }
+
+    if (result.errorCode === 'LOCKOUT_PERMANENT') {
+      setErrorMessage(t('生体認証がロックされました。PINコードで解除してください'))
+      return
+    }
+
+    if (result.errorCode === 'HW_UNAVAILABLE' || result.errorCode === 'SECURITY_UPDATE_REQUIRED') {
+      setErrorMessage(t('生体認証を一時的に利用できません。PINコードで解除してください'))
+      return
+    }
+
+    if (result.errorCode === 'NOT_ENABLED') {
+      lockStore.androidBiometricEnabled = false
+      isBiometricAvailable.value = false
+      return
+    }
+
+    setErrorMessage(t('生体認証に失敗しました'), 3000)
+  }
+  finally {
+    isVerifying.value = false
+  }
+}
+
+/**
+ * 生体認証を試行（Android: BiometricPrompt / Web: WebAuthn）
  */
 async function tryBiometric() {
-  if (!isBiometricAvailable.value) return
+  if (!isBiometricAvailable.value || isVerifying.value || !lockStore.canAttempt) return
+
+  if (isAndroidBiometricSupportedPlatform()) {
+    await tryAndroidBiometric()
+    return
+  }
+
+  clearErrorTimer()
+  isVerifying.value = true
 
   try {
     // 暗号学的に安全なランダムチャレンジを生成
@@ -80,17 +184,17 @@ async function tryBiometric() {
     })
 
     if (credential) {
+      errorMessage.value = ''
+      showError.value = false
       lockStore.unlock()
     }
   }
   catch {
     // ユーザーがキャンセルした場合やエラー時
-    errorMessage.value = '生体認証に失敗しました'
-    showError.value = true
-    setTimeout(() => {
-      showError.value = false
-      errorMessage.value = ''
-    }, 3000)
+    setErrorMessage(t('生体認証に失敗しました'), 3000)
+  }
+  finally {
+    isVerifying.value = false
   }
 }
 
@@ -100,7 +204,21 @@ async function tryBiometric() {
 async function checkBiometricAvailability() {
   if (typeof window === 'undefined') return
 
-  // PublicKeyCredentialがサポートされているか確認
+  if (isAndroidBiometricSupportedPlatform()) {
+    const status = await lockStore.refreshAndroidBiometricStatus()
+    isBiometricAvailable.value = status.available && status.enabled
+    if (status.autoDisabled) {
+      setErrorMessage(t('端末の生体認証設定が変更されたため、生体認証を無効化しました。PINコードで解除してください'))
+      return
+    }
+    if (isBiometricAvailable.value && lockStore.canAttempt && !hasAutoPrompted.value) {
+      hasAutoPrompted.value = true
+      void tryAndroidBiometric()
+    }
+    return
+  }
+
+  // Web/PWA: PublicKeyCredentialがサポートされているか確認
   if (window.PublicKeyCredential) {
     try {
       const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
@@ -113,7 +231,11 @@ async function checkBiometricAvailability() {
 }
 
 onMounted(() => {
-  checkBiometricAvailability()
+  void checkBiometricAvailability()
+})
+
+onUnmounted(() => {
+  clearErrorTimer()
 })
 </script>
 
@@ -158,16 +280,17 @@ onMounted(() => {
 
       <!-- 生体認証ボタン -->
       <div
-        v-if="isBiometricAvailable"
+        v-if="isBiometricAvailable && lockStore.canAttempt"
         class="lock-screen__biometric"
       >
         <UiButton
           variant="secondary"
-          :disabled="isVerifying"
+          :disabled="isVerifying || !lockStore.canAttempt"
+          data-testid="biometric-unlock-button"
           @click="tryBiometric"
         >
           <Icon name="mdi:fingerprint" />
-          生体認証で解除
+          {{ $t('生体認証で解除') }}
         </UiButton>
       </div>
 
@@ -179,7 +302,7 @@ onMounted(() => {
         <Icon name="mdi:lock-alert" />
         <p>{{ $t('試行回数が上限に達しました') }}</p>
         <p class="blocked-hint">
-          アプリを再起動してください
+          {{ $t('アプリを再起動してください') }}
         </p>
       </div>
     </div>

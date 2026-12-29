@@ -390,4 +390,21 @@ describe('クラウドバックアップと復元', () => {
     expect(histories[0]?.status).toBe('failed')
     expect(histories[0]?.error).toBe('クラウドとの通信がタイムアウトしました')
   })
+
+  it('クラウド復元時に同一端末の生体認証状態（Android / WebAuthn）を常に無効化する', async () => {
+    const lockStore = useLockStore()
+    lockStore.biometricEnabled = true
+    lockStore.biometricCredentialId = 'cred-id'
+    lockStore.androidBiometricEnabled = true
+    const syncSpy = vi.spyOn(lockStore, 'syncBiometricDisabledAfterRestore')
+
+    const store = useCloudBackupStore()
+    vi.spyOn(store, 'getAdapter').mockReturnValue(mockAdapter(backupFixture()))
+    await store.restore(configId, remotePath)
+
+    expect(syncSpy).toHaveBeenCalledOnce()
+    expect(lockStore.biometricEnabled).toBe(false)
+    expect(lockStore.biometricCredentialId).toBeNull()
+    expect(lockStore.androidBiometricEnabled).toBe(false)
+  })
 })
