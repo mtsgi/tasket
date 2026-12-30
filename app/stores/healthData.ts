@@ -23,6 +23,8 @@ import {
   readHealthConnectDailyData,
   readHealthConnectDateRangeData,
   writeHealthConnectDailyData,
+  type HealthConnectBulkWriteProgress,
+  type HealthConnectBulkWriteResult,
   type HealthConnectMetricKey,
 } from '~/utils/healthConnect'
 import dayjs from 'dayjs'
@@ -32,6 +34,24 @@ interface HealthDataFetchState {
   inFlightToken: object | null
   generation: number
 }
+
+/**
+ * Health Connect 操作の種別（排他制御用）
+ */
+export type HealthConnectOperationKind = 'singleRead' | 'singleWrite' | 'bulkRead' | 'bulkWrite'
+
+/**
+ * 別のHealth Connect操作が実行中のため開始できない場合のエラー
+ */
+export class HealthConnectBusyError extends Error {
+  constructor(public readonly activeOperation: HealthConnectOperationKind) {
+    super(`Another Health Connect operation is in progress: ${activeOperation}`)
+    this.name = 'HealthConnectBusyError'
+  }
+}
+
+/** 一括書き込みで連続して例外が発生した場合に中断する日数 */
+const BULK_WRITE_MAX_CONSECUTIVE_ERRORS = 5
 
 const healthDataFetchStates = new WeakMap<object, HealthDataFetchState>()
 
@@ -52,6 +72,7 @@ export const useHealthDataStore = defineStore('healthData', {
     healthDataList: [] as HealthData[], // すべての健康データ
     isLoading: false, // 読み込み中フラグ
     error: null as string | null, // エラーメッセージ
+    hcOperation: null as HealthConnectOperationKind | null, // 実行中のHealth Connect操作（排他制御）
   }),
 
   /**
@@ -366,6 +387,24 @@ export const useHealthDataStore = defineStore('healthData', {
     },
 
     /**
+     * Health Connect操作の排他ロックを取得する（単日読み書き・一括取得・一括書き込みは同時実行不可）
+     * @throws HealthConnectBusyError 他の操作が実行中の場合
+     */
+    acquireHcOperation(kind: HealthConnectOperationKind) {
+      if (this.hcOperation !== null) {
+        throw new HealthConnectBusyError(this.hcOperation)
+      }
+      this.hcOperation = kind
+    },
+
+    /**
+     * Health Connect操作の排他ロックを解放する
+     */
+    releaseHcOperation() {
+      this.hcOperation = null
+    },
+
+    /**
      * 指定日の健康データをHealth Connectから読み取ってマージ保存
      * @param date - 日付文字列（YYYY-MM-DD）
      * @param options - フォームで未保存編集中の項目（dirtyMetrics）などの保護オプション
@@ -383,6 +422,7 @@ export const useHealthDataStore = defineStore('healthData', {
       allFailed: boolean
       allPermissionDenied: boolean
     }> {
+      this.acquireHcOperation('singleRead')
       this.isLoading = true
       this.error = null
       try {
@@ -480,6 +520,7 @@ export const useHealthDataStore = defineStore('healthData', {
       }
       finally {
         this.isLoading = false
+        this.releaseHcOperation()
       }
     },
 
@@ -495,6 +536,7 @@ export const useHealthDataStore = defineStore('healthData', {
       allFailed: boolean
       allPermissionDenied: boolean
     }> {
+      this.acquireHcOperation('bulkRead')
       this.isLoading = true
       this.error = null
       try {
@@ -570,6 +612,7 @@ export const useHealthDataStore = defineStore('healthData', {
       }
       finally {
         this.isLoading = false
+        this.releaseHcOperation()
       }
     },
 
@@ -587,6 +630,7 @@ export const useHealthDataStore = defineStore('healthData', {
       localOnlyFields: HealthConnectMetricKey[]
       nothingToWrite: boolean
     }> {
+      this.acquireHcOperation('singleWrite')
       this.isLoading = true
       this.error = null
       try {
@@ -660,6 +704,139 @@ export const useHealthDataStore = defineStore('healthData', {
       }
       finally {
         this.isLoading = false
+        this.releaseHcOperation()
+      }
+    },
+
+    /**
+     * 指定期間のローカル健康データをHealth Connectへ1日ずつ一括書き込みする
+     * - 1日ごとに最新のローカルデータから差分（buildHealthConnectWritePayload）を算出して書き込む
+     * - 1日の書き込み完了ごとに healthConnectSync を即時永続化する（中止・失敗後の再実行は未同期分のみ処理）
+     * - 加算型項目の二重計上防止はネイティブ側の書き込み時ライブ読み取り＋既存の差分ルールに従う
+     * - shouldCancel が true を返した場合は、進行中の1日分を保存してから中止する
+     * - 連続して例外が発生した場合は中断する
+     * @param options.startDate - 開始日（YYYY-MM-DD）
+     * @param options.endDate - 終了日（YYYY-MM-DD）
+     * @param options.onProgress - 1日処理ごとの進捗通知
+     * @param options.shouldCancel - 日と日の間で確認するキャンセル判定
+     */
+    async writeRangeToHealthConnect(options: {
+      startDate: string
+      endDate: string
+      onProgress?: (progress: HealthConnectBulkWriteProgress) => void
+      shouldCancel?: () => boolean
+    }): Promise<HealthConnectBulkWriteResult> {
+      this.acquireHcOperation('bulkWrite')
+      this.error = null
+      const result: HealthConnectBulkWriteResult = {
+        totalDays: 0,
+        processedDays: 0,
+        writtenDays: 0,
+        writtenFieldsCount: 0,
+        unchangedDays: 0,
+        localOnlyFieldsCount: 0,
+        permissionSkippedFieldsCount: 0,
+        invalidFieldsCount: 0,
+        failedDays: 0,
+        failedFieldsCount: 0,
+        cancelled: false,
+        aborted: false,
+        remainingDays: 0,
+      }
+      try {
+        const rangeList = await getHealthDataByDateRange(options.startDate, options.endDate)
+        const dates = [...new Set(rangeList.map(data => data.date))].sort()
+        result.totalDays = dates.length
+        let consecutiveErrors = 0
+
+        for (const date of dates) {
+          if (options.shouldCancel?.()) {
+            result.cancelled = true
+            break
+          }
+
+          try {
+            // 実行中に編集された可能性があるため、日ごとに最新のローカルデータを取得する
+            const latest = await getHealthDataByDate(date)
+            if (!latest) {
+              result.unchangedDays++
+            }
+            else {
+              const previousSync = latest.healthConnectSync
+              const { payload, targetFields, localOnlyFields } = buildHealthConnectWritePayload(latest, previousSync)
+              if (targetFields.length === 0) {
+                result.unchangedDays++
+                result.localOnlyFieldsCount += localOnlyFields.length
+              }
+              else {
+                const writeResult = await writeHealthConnectDailyData(date, payload)
+                const failedFields = writeResult.failedFields ?? []
+                const pluginLocalOnlyFields = writeResult.localOnlyFields ?? []
+                const combinedLocalOnly = new Set<HealthConnectMetricKey>([...localOnlyFields, ...pluginLocalOnlyFields])
+                const succeededFields = writeResult.writtenFields.filter(field => !failedFields.includes(field))
+                const hasPendingSleepDeletes = (writeResult.pendingDeleteSleepClientRecordIds?.length ?? 0) > 0
+
+                if (writeResult.writtenFields.length > 0 || hasPendingSleepDeletes || pluginLocalOnlyFields.length > 0) {
+                  const updatedSync = applyWrittenFieldsToSyncMetadata(
+                    { ...latest, healthConnectSync: previousSync },
+                    writeResult.writtenFields,
+                    payload,
+                    writeResult,
+                  )
+                  // 書き込み中のフォーム編集を上書きしないよう、保存直前の最新レコードに同期メタデータのみ反映する
+                  const fresh = (await getHealthDataByDate(date)) ?? latest
+                  await this.saveHealthDataItem({ ...fresh, healthConnectSync: updatedSync })
+                }
+
+                if (succeededFields.length > 0) {
+                  result.writtenDays++
+                  result.writtenFieldsCount += succeededFields.length
+                }
+                result.localOnlyFieldsCount += combinedLocalOnly.size
+                result.permissionSkippedFieldsCount += (writeResult.skippedPermissionFields ?? []).length
+                result.invalidFieldsCount += (writeResult.invalidFields ?? []).length
+                if (failedFields.length > 0) {
+                  result.failedDays++
+                  result.failedFieldsCount += failedFields.length
+                }
+              }
+            }
+            consecutiveErrors = 0
+          }
+          catch (error) {
+            console.error(`Failed to bulk write ${date} to Health Connect:`, error)
+            result.failedDays++
+            result.failedFieldsCount += 1
+            consecutiveErrors++
+          }
+
+          result.processedDays++
+          options.onProgress?.({
+            processedDays: result.processedDays,
+            totalDays: result.totalDays,
+            currentDate: date,
+          })
+
+          if (consecutiveErrors >= BULK_WRITE_MAX_CONSECUTIVE_ERRORS) {
+            result.aborted = true
+            this.error = 'Aborted bulk write to Health Connect due to consecutive errors'
+            break
+          }
+
+          // UIスレッドをブロックしないよう、1日ごとに制御を戻す
+          await new Promise<void>(resolve => setTimeout(resolve, 0))
+        }
+
+        result.remainingDays = result.totalDays - result.processedDays
+        return result
+      }
+      catch (error) {
+        this.error = error instanceof Error ? error.message : 'Unknown error'
+        console.error('Failed to bulk write to Health Connect:', error)
+        throw error
+      }
+      finally {
+        this.releaseHcOperation()
       }
     },
 

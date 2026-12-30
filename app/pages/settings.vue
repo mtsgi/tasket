@@ -5,10 +5,11 @@
  */
 import { useSettingsStore } from '~/stores/settings'
 import { useLockStore } from '~/stores/lock'
-import { useHealthDataStore } from '~/stores/healthData'
+import { HealthConnectBusyError, useHealthDataStore } from '~/stores/healthData'
 import PinInput from '~/components/shared/PinInput.vue'
 import PresetManager from '~/components/settings/PresetManager.vue'
 import ExpenseCategoryManager from '~/components/settings/ExpenseCategoryManager.vue'
+import HealthConnectBulkWriteModal from '~/components/settings/HealthConnectBulkWriteModal.vue'
 import { useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import {
@@ -47,6 +48,9 @@ const hcAnyReadGranted = ref(false)
 const hcAnyWriteGranted = ref(false)
 const isCheckingHC = ref(false)
 const isSyncingRecentHC = ref(false)
+const showHcBulkWriteModal = ref(false)
+// 設定画面内外を問わず、Health Connect操作（単日読み書き・一括取得・一括書き込み）の実行中は他の操作を無効化
+const isHcBusy = computed(() => isSyncingRecentHC.value || healthDataStore.hcOperation !== null)
 
 // オンデバイスAI（Gemini Nano）食事写真解析 関連状態
 const mealAiAvailability = ref<MealAiAvailabilityResult>({
@@ -234,6 +238,10 @@ async function handleBulkSyncHealthConnect() {
   }
   catch (e) {
     console.error('Failed to bulk sync from Health Connect:', e)
+    if (e instanceof HealthConnectBusyError) {
+      alert(t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください'))
+      return
+    }
     alert(t('Health Connectからのデータ取得に失敗しました'))
   }
   finally {
@@ -829,7 +837,7 @@ function goBack() {
             <UiButton
               variant="secondary"
               block
-              :disabled="isCheckingHC || isSyncingRecentHC"
+              :disabled="isCheckingHC || isHcBusy"
               @click="handleRequestHealthConnectPermissions"
             >
               <Icon name="mdi:shield-check-outline" />
@@ -839,7 +847,7 @@ function goBack() {
             <UiButton
               variant="secondary"
               block
-              :disabled="isCheckingHC || isSyncingRecentHC"
+              :disabled="isCheckingHC || isHcBusy"
               @click="handleOpenHealthConnectSettings"
             >
               <Icon name="mdi:open-in-new" />
@@ -850,15 +858,33 @@ function goBack() {
               v-if="settingsStore.healthConnectSettings.enabled"
               variant="primary"
               block
-              :disabled="isCheckingHC || isSyncingRecentHC"
+              :disabled="isCheckingHC || isHcBusy"
               @click="handleBulkSyncHealthConnect"
             >
               <Icon name="mdi:cloud-download-outline" />
               {{ isSyncingRecentHC ? $t('同期中') + '...' : $t('直近30日分をHealth Connectから一括取得') }}
             </UiButton>
+
+            <UiButton
+              v-if="settingsStore.healthConnectSettings.enabled"
+              variant="secondary"
+              block
+              :disabled="isCheckingHC || isHcBusy || !hcAnyWriteGranted"
+              @click="showHcBulkWriteModal = true"
+            >
+              <Icon name="mdi:cloud-upload-outline" />
+              {{ healthDataStore.hcOperation === 'bulkWrite' ? $t('書き込み中') + '...' : $t('Health Connectへ一括書き込み') }}
+            </UiButton>
           </div>
         </div>
       </div>
+
+      <HealthConnectBulkWriteModal
+        v-if="isAndroidApp"
+        :show="showHcBulkWriteModal"
+        :permissions="hcPermissions"
+        @close="showHcBulkWriteModal = false"
+      />
 
       <!-- オンデバイスAI食事写真解析（Gemini Nano）設定 -->
       <div class="health-connect-settings-block meal-ai-settings-block">
