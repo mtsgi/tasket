@@ -114,6 +114,27 @@ export function getUniqueItemTitles(items: Item[], scope: TitleRenameScope = 'al
 }
 
 /**
+ * 修正後タイトル用のオートコンプリート候補を整形する
+ * - trim() 後の重複を除外して見た目上の重複を防ぐ
+ * - 修正対象タイトルと完全一致する候補は除外する（末尾空白の除去など別文字列になる候補は残す）
+ */
+export function getTargetTitleSuggestions(titles: string[], sourceTitle: string): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+
+  for (const title of titles) {
+    const trimmed = normalizeTargetTitle(title)
+    if (trimmed.length === 0) continue
+    if (trimmed === sourceTitle) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+
+  return result
+}
+
+/**
  * 修正対象タイトルと種別スコープに完全一致するアイテム配列を返す
  * 支出ランキングや支出カテゴリ一括分類と整合させるため、生文字列の完全一致で照合する
  */

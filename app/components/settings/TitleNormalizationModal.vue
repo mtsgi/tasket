@@ -35,6 +35,10 @@ const settingsStore = useSettingsStore()
     <p class="modal-description">
       {{ t('アイテムのタイトル表記揺れを一括で統一できます。支出ランキングの分散解消やカテゴリ自動補完の精度向上に役立ちます。') }}
     </p>
+    <p class="modal-scope-note">
+      <Icon name="mdi:information-outline" />
+      <span>{{ t('表示中の月・年に限らず、全期間のアイテムが対象になります。') }}</span>
+    </p>
     <TitleNormalizationTool
       :initial-scope="initialScope"
       :initial-source-title="initialSourceTitle"
@@ -55,13 +59,31 @@ const settingsStore = useSettingsStore()
 
 <style lang="scss" scoped>
 .modal-description {
-  margin: 0 0 14px;
+  margin: 0 0 8px;
   font-size: 14px;
   line-height: 1.5;
   color: #666;
 
   .dark-mode & {
     color: #b0b0b0;
+  }
+}
+
+.modal-scope-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background-color: #f5f7fa;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #555;
+
+  .dark-mode & {
+    background-color: #1f2228;
+    color: #b8c2cc;
   }
 }
 </style>

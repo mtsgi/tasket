@@ -1044,6 +1044,8 @@ export default {
   '表記揺れ修正': 'Normalize Titles',
   'アイテムのタイトル表記揺れを一括で統一できます。支出ランキングの分散解消やカテゴリ自動補完の精度向上に役立ちます。':
     'Unify inconsistent item titles in bulk to keep expense rankings accurate and improve category auto-completion.',
+  '表示中の月・年に限らず、全期間のアイテムが対象になります。':
+    'Applies to matching items across all dates, not just the currently viewed month or year.',
   '対象種別': 'Target Type',
   '修正対象タイトル': 'Title to Replace',
   '修正後タイトル': 'New Title',

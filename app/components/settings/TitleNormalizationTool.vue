@@ -10,6 +10,7 @@ import ExpenseBulkCategoryModal from '~/components/settings/ExpenseBulkCategoryM
 import {
   countItemsByTitle,
   getMatchingTitleItems,
+  getTargetTitleSuggestions,
   hasExpenseCategoryMismatch,
   normalizeTargetTitle,
   TitleNormalizationError,
@@ -74,6 +75,13 @@ watch(() => props.initialSourceTitle, (nextTitle) => {
   sourceTitle.value = nextTitle
 })
 
+// 条件を変更した際は過去のエラー表示をクリアする
+watch([scope, sourceTitle, targetTitle], () => {
+  if (errorMessage.value) {
+    errorMessage.value = ''
+  }
+})
+
 onMounted(() => {
   void itemsStore.fetchItems()
 })
@@ -92,6 +100,11 @@ const scopeOptions = computed<Array<{ value: TitleRenameScope, label: string }>>
 
 // 選択中スコープに応じたオートコンプリート候補（出現回数降順・最新日時降順）
 const titleSuggestions = computed(() => itemsStore.getUniqueItemTitlesByScope(scope.value))
+
+// 修正後タイトル用の候補（trim 後の重複と sourceTitle と完全一致する候補を除外）
+const targetTitleSuggestions = computed(() =>
+  getTargetTitleSuggestions(titleSuggestions.value, sourceTitle.value),
+)
 
 // 正規化済みの修正後タイトル
 const normalizedTargetTitle = computed(() => normalizeTargetTitle(targetTitle.value))
@@ -144,21 +157,28 @@ const canSwapTitles = computed(() =>
   !busy.value && (sourceTitle.value.length > 0 || targetTitle.value.length > 0),
 )
 
-// 支出カテゴリの混在・未分類案内を表示すべきタイトルを算出
-const suggestedBulkCategoryTitle = computed<string | null>(() => {
-  if (sourceCounts.value.expense > 0 && normalizedTargetTitle.value.length > 0 && !isSameTitle.value) {
-    if (hasExpenseCategoryMismatch(matchedItems.value, existingTargetItems.value)) {
-      return normalizedTargetTitle.value
-    }
+// 実行前（入力中）の支出カテゴリ混在・未分類の事前案内フラグ（ボタンは出さずテキスト案内のみ）
+const hasPreMergeExpenseCategoryHint = computed(() => {
+  if (sourceCounts.value.expense === 0 || normalizedTargetTitle.value.length === 0 || isSameTitle.value) {
+    return false
   }
-  if (lastMergedExpenseTitle.value) {
-    const mergedExpenses = getMatchingTitleItems(itemsStore.items, lastMergedExpenseTitle.value, 'expense')
-    if (hasExpenseCategoryMismatch(mergedExpenses, [])) {
-      return lastMergedExpenseTitle.value
-    }
-  }
-  return null
+  return hasExpenseCategoryMismatch(matchedItems.value, existingTargetItems.value)
 })
+
+// 一括タイトル変更の実行完了後に「支出の一括分類」ボタンを表示すべきタイトル
+// 対象種別を todo / income へ切り替えた場合は支出向け案内を非表示にする
+const completedBulkCategoryTitle = computed<string | null>(() => {
+  if (!lastMergedExpenseTitle.value || (scope.value !== 'all' && scope.value !== 'expense')) {
+    return null
+  }
+  const mergedExpenses = getMatchingTitleItems(itemsStore.items, lastMergedExpenseTitle.value, 'expense')
+  return hasExpenseCategoryMismatch(mergedExpenses, []) ? lastMergedExpenseTitle.value : null
+})
+
+// 支出カテゴリ案内ボックスの表示有無
+const showExpenseCategoryHint = computed(() =>
+  hasPreMergeExpenseCategoryHint.value || Boolean(completedBulkCategoryTitle.value),
+)
 
 /** スコープ値の表示用ラベルを返す */
 function getScopeLabel(targetScope: TitleRenameScope): string {
@@ -377,7 +397,7 @@ function openBulkCategoryModal(title: string) {
         <UiAutocomplete
           :id="targetInputId"
           v-model="targetTitle"
-          :suggestions="titleSuggestions"
+          :suggestions="targetTitleSuggestions"
           :placeholder="t('統一後のタイトルを入力・選択')"
           :disabled="busy"
         />
@@ -423,20 +443,23 @@ function openBulkCategoryModal(title: string) {
       </div>
 
       <div
-        v-if="suggestedBulkCategoryTitle"
+        v-if="showExpenseCategoryHint"
         class="category-hint-box"
+        data-testid="expense-category-hint"
       >
         <p class="category-hint-text">
           <Icon name="mdi:tag-outline" />
           <span>{{ t('統合後の支出に複数のカテゴリまたは未分類が混在します。カテゴリを揃えたい場合は「支出の一括分類」をご利用ください。') }}</span>
         </p>
         <UiButton
+          v-if="completedBulkCategoryTitle"
           variant="secondary"
           :disabled="busy"
-          @click="openBulkCategoryModal(suggestedBulkCategoryTitle)"
+          data-testid="open-bulk-category-btn"
+          @click="openBulkCategoryModal(completedBulkCategoryTitle)"
         >
           <Icon name="mdi:tag-multiple-outline" />
-          {{ t('「{title}」のカテゴリを一括分類', { title: suggestedBulkCategoryTitle }) }}
+          {{ t('「{title}」のカテゴリを一括分類', { title: completedBulkCategoryTitle }) }}
         </UiButton>
       </div>
 
@@ -888,7 +911,7 @@ function openBulkCategoryModal(title: string) {
   @media (max-width: 600px) {
     left: 16px;
     right: 16px;
-    bottom: 16px;
+    bottom: calc(16px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
     max-width: none;
   }
 }
@@ -909,8 +932,8 @@ function openBulkCategoryModal(title: string) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 36px;
-  min-height: 36px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 4px;
   border: none;
   border-radius: 6px;

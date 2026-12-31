@@ -576,13 +576,25 @@ export const useItemsStore = defineStore('items', {
 
     /**
      * 指定タイトル・種別スコープに一致するアイテムのタイトルを一括変更する
-     * IndexedDB の単一書き込みトランザクションで原子的に更新し、成功した最新レコードをストアへ即時同期する
+     * IndexedDB の単一書き込みトランザクションで原子的に更新し、成功した最新レコードを単一パス O(N+M) でストアへ同期する
      */
     async bulkRenameTitles(options: BulkRenameItemTitlesOptions) {
       const result = await bulkRenameItemTitlesInDB(options)
       bumpFetchGeneration(this)
-      for (const updatedItem of result.updatedItems) {
-        this.syncLocalItem(updatedItem)
+      if (result.updatedItems.length > 0) {
+        const updatedById = new Map(result.updatedItems.map(item => [item.id, item]))
+        const nextItems = this.items.map((item) => {
+          const updated = updatedById.get(item.id)
+          if (updated) {
+            updatedById.delete(item.id)
+            return updated
+          }
+          return item
+        })
+        if (updatedById.size > 0) {
+          nextItems.push(...updatedById.values())
+        }
+        this.items = nextItems
       }
       return result
     },

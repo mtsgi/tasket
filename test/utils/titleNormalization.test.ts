@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   countItemsByTitle,
   getMatchingTitleItems,
+  getTargetTitleSuggestions,
   getUniqueItemTitles,
   hasExpenseCategoryMismatch,
   isTitleRenameScope,
@@ -72,6 +73,17 @@ describe('titleNormalization ユーティリティ', () => {
 
       // income のみ
       expect(getUniqueItemTitles(items, 'income')).toEqual(['給料'])
+    })
+  })
+
+  describe('getTargetTitleSuggestions', () => {
+    it('trim 後の重複と sourceTitle と完全一致する候補を除外し、末尾空白除去後の候補は残す', () => {
+      const titles = ['コーヒー', 'コーヒー ', '  コーヒー', 'こーひー', '   ', 'カフェ']
+
+      expect(getTargetTitleSuggestions(titles, 'こーひー')).toEqual(['コーヒー', 'カフェ'])
+      expect(getTargetTitleSuggestions(titles, 'コーヒー')).toEqual(['こーひー', 'カフェ'])
+      // 末尾空白付きタイトルを修正対象に選んだ場合は、正規化後の「コーヒー」を候補に残す
+      expect(getTargetTitleSuggestions(titles, 'コーヒー ')).toEqual(['コーヒー', 'こーひー', 'カフェ'])
     })
   })
 
