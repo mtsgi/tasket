@@ -370,5 +370,58 @@ describe('useItemsStore', () => {
         expect(store.getItemsByYear('2026')).toHaveLength(1)
       })
     })
+
+    describe('表記揺れ修正ツール（getUniqueItemTitlesByScope / bulkRenameTitles）', () => {
+      it('getUniqueItemTitlesByScope が対象種別ごとの一意タイトルを頻度順で返す', () => {
+        const store = useItemsStore()
+        store.items = [
+          createExpenseItem({ id: 'e1', title: 'コンビニ', scheduled_at: new Date('2025-12-10T10:00:00') }),
+          createExpenseItem({ id: 'e2', title: 'コンビニ', scheduled_at: new Date('2025-12-11T10:00:00') }),
+          createExpenseItem({ id: 'e3', title: 'カフェ', scheduled_at: new Date('2025-12-12T10:00:00') }),
+          createItem({ id: 't1', title: '読書', scheduled_at: new Date('2025-12-13T10:00:00') }),
+          createIncomeItem({ id: 'i1', title: '給与', scheduled_at: new Date('2025-12-14T10:00:00') }),
+        ]
+
+        expect(store.getUniqueItemTitlesByScope('all')).toEqual(['コンビニ', '給与', '読書', 'カフェ'])
+        expect(store.getUniqueItemTitlesByScope('expense')).toEqual(['コンビニ', 'カフェ'])
+        expect(store.getUniqueItemTitlesByScope('todo')).toEqual(['読書'])
+        expect(store.getUniqueItemTitlesByScope('income')).toEqual(['給与'])
+      })
+
+      it('bulkRenameTitles が DB 更新結果をローカルストアへ即時同期する', async () => {
+        const { bulkRenameItemTitlesInDB } = await import('~/utils/db')
+        const store = useItemsStore()
+        const original = createExpenseItem({ id: 'e1', title: 'こーひー', amount: 500, categoryId: 'expense-food' })
+        const keep = createItem({ id: 't1', title: 'こーひー' })
+        store.items = [original, keep]
+
+        const updated = { ...original, title: 'コーヒー' }
+        vi.mocked(bulkRenameItemTitlesInDB).mockResolvedValueOnce({
+          updatedCount: 1,
+          sourceTitle: 'こーひー',
+          targetTitle: 'コーヒー',
+          scope: 'expense',
+          updatedItems: [updated],
+        })
+
+        const result = await store.bulkRenameTitles({
+          sourceTitle: 'こーひー',
+          targetTitle: 'コーヒー',
+          scope: 'expense',
+          expectedIds: ['e1'],
+        })
+
+        expect(bulkRenameItemTitlesInDB).toHaveBeenCalledWith({
+          sourceTitle: 'こーひー',
+          targetTitle: 'コーヒー',
+          scope: 'expense',
+          expectedIds: ['e1'],
+        })
+        expect(result.updatedCount).toBe(1)
+        expect(store.items.find(i => i.id === 'e1')?.title).toBe('コーヒー')
+        expect(store.items.find(i => i.id === 'e1')?.categoryId).toBe('expense-food')
+        expect(store.items.find(i => i.id === 't1')?.title).toBe('こーひー')
+      })
+    })
   })
 })
