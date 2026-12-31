@@ -3,6 +3,8 @@
  * 汎用テキスト入力コンポーネント
  * 各種テキスト入力フィールドに対応した再利用可能なコンポーネント
  */
+import type { EnterKeyHint } from '~/utils/keyboard'
+
 const props = defineProps<{
   /** v-modelで使用する値 */
   modelValue: string | number | undefined
@@ -20,6 +22,8 @@ const props = defineProps<{
   max?: number | string
   /** id属性 */
   id?: string
+  /** モバイルソフトキーボードのEnterキー表示ヒント */
+  enterkeyhint?: EnterKeyHint
 }>()
 
 const emit = defineEmits<{
@@ -50,6 +54,7 @@ function handleInput(event: Event) {
     :disabled="disabled"
     :min="min"
     :max="max"
+    :enterkeyhint="enterkeyhint"
     class="ui-input"
     @input="handleInput"
   >
