@@ -526,9 +526,18 @@ test/
 
 GitHub Actionsで`main`ブランチへのPushおよびPull Request時に自動でlint + test（`ci.yml`）およびAndroid Debug APKのビルド・Artifactsアップロード（`build-android.yml`）が実行されます。
 
-## Androidアプリ（Capacitor / Health Connect連携 / Gemini NanoオンデバイスAI）
+## Androidアプリ（Capacitor / 生体認証 / Health Connect連携 / Gemini NanoオンデバイスAI）
 
-TasketはCapacitorを使用してWeb/PWA版と共通のソースコードからAndroidネイティブアプリとしてビルドできます。Android版ではAndroidの **Health Connect** との健康データ双方向連携、および **Gemini Nano（ML Kit GenAI Prompt API）** によるオンデバイスAI食事写真解析・栄養素推定を利用できます。
+TasketはCapacitorを使用してWeb/PWA版と共通のソースコードからAndroidネイティブアプリとしてビルドできます。Android版ではAndroid標準の生体認証（`BiometricPrompt`）によるアプリロック解除、**Health Connect** との健康データ双方向連携、および **Gemini Nano（ML Kit GenAI Prompt API）** によるオンデバイスAI食事写真解析・栄養素推定を利用できます。
+
+### Android標準の生体認証（BiometricPrompt）
+
+Android版では、設定画面でPINコードを設定した後、端末に登録済みの指紋認証または対応する顔認証でアプリロックを解除できます。
+
+- **認証強度とPINフォールバック**: `androidx.biometric:biometric` を用いた自作Capacitorプラグイン（`BiometricAuthPlugin`）により、`BIOMETRIC_STRONG` のみを許可します（OS画面ロックへの `DEVICE_CREDENTIAL` フォールバックは行わず、キャンセルや「PINコードを使用」タップ時はエラー表示なしで既存のTasket PIN入力へ戻ります）。
+- **ロック画面の動作**: Android版で生体認証が有効な場合、ロック画面表示時に生体認証プロンプトを1回自動表示します。一時ロックアウト・永久ロックアウト・利用不可時でも、PIN試行回数には加算せずそのままPINコードで解除できます（PIN試行回数上限に到達した場合は生体認証も抑止されます）。
+- **設定の分離とバックアップ・復元保護**: Android版の生体認証有効化フラグは端末ローカルの `SharedPreferences`（`tasket_biometric_prefs`）に分離保存し、`backup_rules.xml` / `data_extraction_rules.xml` によりAndroidのクラウドバックアップおよび端末間転送（D2D）対象から除外しています。またTasketのJSON・クラウドバックアップでは生体認証設定をエクスポートに含めず、バックアップ復元時は同一端末であってもWebAuthn / Android双方の生体認証を常に無効化します。
+- **端末側の生体情報変更時の挙動**: 端末側で生体情報がすべて削除された場合（`BIOMETRIC_ERROR_NONE_ENROLLED`）やハードウェア非搭載が検知された場合は、Android側の生体認証設定を自動的に無効化しPIN入力へフォールバックします（※Android Keystoreは使用しない設計のため、既存の生体情報を残したまま新しい指紋を追加登録したケースの単独検知は行いません）。
 
 ### Gemini NanoによるオンデバイスAI食事写真解析・栄養推定
 

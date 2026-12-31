@@ -31,6 +31,12 @@ import {
   validateItemSchedule,
   validatePresetSchedule,
 } from '~/utils/itemSchedule'
+import {
+  TitleNormalizationError,
+  validateTitleRenameInput,
+  type BulkRenameItemTitlesOptions,
+  type BulkRenameItemTitlesResult,
+} from '~/utils/titleNormalization'
 
 /**
  * データベーススキーマの型定義
@@ -623,6 +629,78 @@ export async function updateItemWithEditInDB(
     })
   }
   return result
+}
+
+/**
+ * 指定されたタイトルと種別スコープに完全一致するアイテムのタイトルを
+ * 単一の IndexedDB 書き込みトランザクションで原子的に一括更新する
+ * - 確認時点の対象 ID スナップショット（expectedIds）と照合し、競合変更時は中断する
+ * - 1件でも検証または書き込みに失敗した場合はトランザクション全体をロールバックする
+ * - タイトル以外の既存フィールド（予定状態・食事ログ・支出カテゴリ・写真・備考等）は一切変更しない
+ */
+export async function bulkRenameItemTitlesInDB(
+  options: BulkRenameItemTitlesOptions,
+): Promise<BulkRenameItemTitlesResult> {
+  const scope = options.scope ?? 'all'
+  const validated = validateTitleRenameInput(options.sourceTitle, options.targetTitle, scope)
+  const db = await getDB()
+  const tx = db.transaction('items', 'readwrite')
+
+  return commitTransaction(tx, async () => {
+    const store = tx.store
+    const matchedRawItems: Item[] = []
+
+    // カーソルで1件ずつ走査し、非対象アイテム（写真等を含む）をメモリに溜め込まない
+    let cursor = validated.scope === 'all'
+      ? await store.openCursor()
+      : await store.index('by-type').openCursor(validated.scope)
+
+    while (cursor) {
+      if (cursor.value.title === validated.sourceTitle) {
+        matchedRawItems.push(cursor.value)
+      }
+      cursor = await cursor.continue()
+    }
+
+    // 確認ダイアログ表示時点のスナップショットID集合と一致しない場合は競合とみなして中断
+    if (options.expectedIds !== undefined) {
+      const expected = new Set(options.expectedIds)
+      const isSameSet = matchedRawItems.length === expected.size
+        && matchedRawItems.every(item => expected.has(item.id))
+      if (!isSameSet) {
+        throw new TitleNormalizationError(
+          'CONCURRENT_TARGETS_CHANGED',
+          '対象のデータが変更されました。件数を確認してやり直してください',
+        )
+      }
+    }
+
+    if (matchedRawItems.length === 0) {
+      throw new TitleNormalizationError(
+        'NO_MATCHING_ITEMS',
+        '変更対象のアイテムが見つかりません',
+      )
+    }
+
+    const updatedItems: Item[] = []
+    for (const rawItem of matchedRawItems) {
+      const latest = normalizeItem(rawItem)
+      const nextItem = validateItemSchedule({
+        ...latest,
+        title: validated.targetTitle,
+      })
+      await store.put(nextItem)
+      updatedItems.push(normalizeItem(nextItem))
+    }
+
+    return {
+      updatedCount: updatedItems.length,
+      sourceTitle: validated.sourceTitle,
+      targetTitle: validated.targetTitle,
+      scope: validated.scope,
+      updatedItems,
+    }
+  })
 }
 
 /**

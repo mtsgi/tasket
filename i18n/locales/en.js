@@ -293,9 +293,28 @@ export default {
   'PINコードを設定しました': 'PIN code has been set',
   'PIN設定に失敗しました': 'Failed to set PIN',
   '生体認証を登録しました': 'Biometric authentication registered',
+  '生体認証を有効にしました': 'Biometric authentication enabled',
+  '生体認証を無効にしました': 'Biometric authentication disabled',
   '生体認証の登録に失敗しました。デバイスが生体認証に対応しているか確認してください。':
     'Failed to register biometric authentication. Please check if your device supports biometric authentication.',
   'このブラウザは生体認証に対応していません': 'This browser does not support biometric authentication',
+  '端末の設定で生体情報（指紋・顔認証）を登録してから有効にしてください':
+    'Please register biometrics (fingerprint or face) in your device settings first',
+  'この端末は強い生体認証（指紋認証・対応顔認証）に対応していません':
+    'This device does not support strong biometric authentication (fingerprint or supported face unlock)',
+  '現在、生体認証センサーを利用できません。しばらく待ってから再度お試しください':
+    'Biometric hardware is currently unavailable. Please try again later',
+  'セキュリティアップデートが必要なため、現在生体認証を利用できません':
+    'A security update is required before biometric authentication can be used',
+  '端末の生体認証設定が変更されたため、生体認証は自動的に無効化されました':
+    'Biometric authentication was automatically disabled because your device biometric settings changed',
+  '生体認証を有効化するための本人確認': 'Verify your identity to enable biometric authentication',
+  '指紋認証・顔認証でTasketのロックを解除': 'Unlock Tasket with fingerprint or face authentication',
+  'PINコードを使用': 'Use PIN code',
+  '生体認証が一時的にロックされています。しばらく待ってから再度お試しください':
+    'Biometric authentication is temporarily locked. Please wait and try again',
+  '生体認証がロックされています。端末の画面ロック解除後に再度お試しください':
+    'Biometric authentication is locked. Please unlock your device screen and try again',
 
   // Preset management
   'プリセット管理': 'Preset Management',
@@ -448,6 +467,17 @@ export default {
   'PINコードが正しくありません（残り{count}回）': 'Incorrect PIN ({count} attempts remaining)',
   '試行回数が上限に達しました': 'Maximum attempts reached',
   '認証エラーが発生しました': 'Authentication error occurred',
+  '生体認証で解除': 'Unlock with Biometrics',
+  '生体認証に失敗しました': 'Biometric authentication failed',
+  'アプリを再起動してください': 'Please restart the app',
+  '生体認証が一時的にロックされました。しばらく待つか、PINコードで解除してください':
+    'Biometric authentication is temporarily locked. Please wait or unlock with your PIN code',
+  '生体認証がロックされました。PINコードで解除してください':
+    'Biometric authentication is locked. Please unlock with your PIN code',
+  '端末の生体認証設定が変更されたため、生体認証を無効化しました。PINコードで解除してください':
+    'Biometric authentication was disabled due to device setting changes. Please unlock with your PIN code',
+  '生体認証を一時的に利用できません。PINコードで解除してください':
+    'Biometric authentication is temporarily unavailable. Please unlock with your PIN code',
 
   // Item Form
   'TODOのプリセットがありません': 'No TODO presets available',
@@ -1077,4 +1107,37 @@ export default {
     'The execution timestamp was updated in another tab. Please review the latest timestamp and confirm again.',
   '他のタブで実行日時が設定されたため、最新の内容を確認して再度操作してください':
     'The execution timestamp was set in another tab. Please review the latest state and try again.',
+
+  // Title Normalization Tool
+  '表記揺れ修正ツール': 'Title Normalization Tool',
+  '表記揺れ修正': 'Normalize Titles',
+  'アイテムのタイトル表記揺れを一括で統一できます。支出ランキングの分散解消やカテゴリ自動補完の精度向上に役立ちます。':
+    'Unify inconsistent item titles in bulk to keep expense rankings accurate and improve category auto-completion.',
+  '表示中の月・年に限らず、全期間のアイテムが対象になります。':
+    'Applies to matching items across all dates, not just the currently viewed month or year.',
+  '対象種別': 'Target Type',
+  '修正対象タイトル': 'Title to Replace',
+  '修正後タイトル': 'New Title',
+  '変更前のタイトルを入力・選択': 'Enter or select the title to replace',
+  '統一後のタイトルを入力・選択': 'Enter or select the new title',
+  'タイトルを入れ替える': 'Swap titles',
+  '変更対象: {count}件': 'Matching items: {count}',
+  '既存の該当件数: {count}件': 'Existing items with new title: {count}',
+  '統合後の合計: {count}件': 'Total after merge: {count}',
+  '修正対象と修正後に同じタイトルが指定されています': 'The new title is the same as the title to replace',
+  '修正対象のタイトルを入力してください': 'Please enter a title to replace',
+  '修正後のタイトルを入力してください': 'Please enter a new title',
+  '金額・支出カテゴリ・メモ・写真・予定日時などの既存データはすべて保持されます':
+    'All existing fields (amounts, expense categories, notes, photos, schedules) will be preserved',
+  '統合後の支出に複数のカテゴリまたは未分類が混在します。カテゴリを揃えたい場合は「支出の一括分類」をご利用ください。':
+    'Merged expenses have mixed or uncategorized categories. Use "Bulk Categorize Expenses" to unify them.',
+  '「{title}」のカテゴリを一括分類': 'Bulk categorize "{title}"',
+  'タイトル一括変更の確認': 'Confirm Bulk Title Rename',
+  '{count}件のタイトルを「{from}」→「{to}」に変更しますか？': 'Rename {count} item(s) from "{from}" to "{to}"?',
+  'この操作は取り消せません。対象種別: {scope}': 'This action cannot be undone. Target type: {scope}',
+  '一括変更を実行': 'Apply Rename',
+  '変更中...': 'Updating...',
+  '{count}件のタイトルを「{from}」から「{to}」に変更しました': 'Renamed {count} item(s) from "{from}" to "{to}"',
+  'タイトルの一括変更に失敗しました': 'Failed to rename titles',
+  '変更対象のアイテムが見つかりません': 'No matching items found',
 }

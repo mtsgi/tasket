@@ -6,8 +6,10 @@
 import type { ExpenseRankingItem } from '~/types/item'
 import { formatCurrency } from '~/utils/formatters'
 import ExpenseBulkCategoryModal from '~/components/settings/ExpenseBulkCategoryModal.vue'
+import TitleNormalizationModal from '~/components/settings/TitleNormalizationModal.vue'
 
 const selectedTitle = ref<string>()
+const showTitleNormalizationModal = ref(false)
 
 const props = defineProps<{
   ranking: ExpenseRankingItem[]
@@ -39,10 +41,21 @@ const toggleExpanded = () => {
 
 <template>
   <section class="yearly-expense-ranking card">
-    <h2>
-      <Icon name="mdi:podium-gold" />
-      {{ $t('支出ランキング') }}
-    </h2>
+    <div class="ranking-header">
+      <h2>
+        <Icon name="mdi:podium-gold" />
+        {{ $t('支出ランキング') }}
+      </h2>
+      <UiButton
+        v-if="ranking.length > 0"
+        variant="secondary"
+        class="normalize-trigger-btn"
+        @click="showTitleNormalizationModal = true"
+      >
+        <Icon name="mdi:find-replace" />
+        {{ $t('表記揺れ修正') }}
+      </UiButton>
+    </div>
     <p class="ranking-description">
       {{ $t('今年の支出が多い項目') }}
     </p>
@@ -94,6 +107,11 @@ const toggleExpanded = () => {
       :initial-title="selectedTitle"
       @close="selectedTitle = undefined"
     />
+    <TitleNormalizationModal
+      v-if="showTitleNormalizationModal"
+      initial-scope="expense"
+      @close="showTitleNormalizationModal = false"
+    />
   </section>
 </template>
 
@@ -101,10 +119,19 @@ const toggleExpanded = () => {
 .yearly-expense-ranking {
   margin-bottom: 16px;
 
+  .ranking-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
   h2 {
     font-size: 18px;
     font-weight: 600;
-    margin-bottom: 8px;
+    margin: 0;
     color: #666;
     display: flex;
     align-items: center;

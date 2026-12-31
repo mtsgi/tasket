@@ -4,6 +4,14 @@
  * 候補リストから選択可能なテキスト入力フィールド
  */
 import { normalizeKana } from '~/utils/formatters'
+import {
+  createImeCompositionGuard,
+  isEnterSubmitEvent,
+  isImeComposingEvent,
+  isPostCompositionEnterEvent,
+  shouldPreventEnterImplicitSubmit,
+  type EnterKeyHint,
+} from '~/utils/keyboard'
 
 const props = defineProps<{
   /** v-modelで使用する値 */
@@ -18,10 +26,13 @@ const props = defineProps<{
   disabled?: boolean
   /** id属性 */
   id?: string
+  /** モバイルソフトキーボードのEnterキー表示ヒント */
+  enterkeyhint?: EnterKeyHint
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
+  'enter': [event: KeyboardEvent]
 }>()
 
 // 候補リストの表示状態
@@ -30,6 +41,12 @@ const showSuggestions = ref(false)
 const isFocused = ref(false)
 // 選択中の候補のインデックス（キーボード操作用）
 const selectedIndex = ref(-1)
+// WebView / サードパーティ IME の compositionend 直後 Enter 対策
+const compositionGuard = createImeCompositionGuard()
+
+onBeforeUnmount(() => {
+  compositionGuard.reset()
+})
 
 /**
  * 入力値でフィルタリングされた候補リスト
@@ -95,6 +112,37 @@ function selectSuggestion(suggestion: string) {
  * キーボード操作の処理
  */
 function handleKeydown(event: KeyboardEvent) {
+  if (compositionGuard.isComposing() || isImeComposingEvent(event)) {
+    if (isPostCompositionEnterEvent(event)) {
+      event.preventDefault()
+    }
+    return
+  }
+
+  if (compositionGuard.consumePostCompositionEnter(event)) {
+    event.preventDefault()
+    return
+  }
+
+  if (event.key === 'Enter') {
+    if (shouldPreventEnterImplicitSubmit(event)) {
+      event.preventDefault()
+      return
+    }
+    if (showSuggestions.value && selectedIndex.value >= 0 && filteredSuggestions.value[selectedIndex.value]) {
+      event.preventDefault()
+      event.stopPropagation()
+      selectSuggestion(filteredSuggestions.value[selectedIndex.value]!)
+      return
+    }
+    if (isEnterSubmitEvent(event)) {
+      showSuggestions.value = false
+      selectedIndex.value = -1
+      emit('enter', event)
+    }
+    return
+  }
+
   if (!showSuggestions.value || filteredSuggestions.value.length === 0) {
     return
   }
@@ -110,12 +158,6 @@ function handleKeydown(event: KeyboardEvent) {
     case 'ArrowUp':
       event.preventDefault()
       selectedIndex.value = Math.max(selectedIndex.value - 1, -1)
-      break
-    case 'Enter':
-      if (selectedIndex.value >= 0 && filteredSuggestions.value[selectedIndex.value]) {
-        event.preventDefault()
-        selectSuggestion(filteredSuggestions.value[selectedIndex.value]!)
-      }
       break
     case 'Escape':
       showSuggestions.value = false
@@ -133,12 +175,15 @@ function handleKeydown(event: KeyboardEvent) {
       :placeholder="placeholder"
       :required="required"
       :disabled="disabled"
+      :enterkeyhint="enterkeyhint"
       type="text"
       class="ui-autocomplete-input"
       autocomplete="off"
       @input="handleInput"
       @focus="handleFocus"
       @blur="handleBlur"
+      @compositionstart="compositionGuard.onCompositionStart"
+      @compositionend="compositionGuard.onCompositionEnd"
       @keydown="handleKeydown"
     >
     <div
