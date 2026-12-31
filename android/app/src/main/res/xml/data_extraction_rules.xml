@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- 端末固有の生体認証登録フラグはクラウドバックアップから除外する -->
+        <exclude domain="sharedpref" path="tasket_biometric_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <!-- 端末間転送（D2D）でも別端末へ引き継がない -->
+        <exclude domain="sharedpref" path="tasket_biometric_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

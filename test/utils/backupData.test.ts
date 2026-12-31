@@ -416,4 +416,103 @@ describe('JSONとクラウド共通のバックアップ形式', () => {
 
     expect(await getAllItems()).toEqual([item])
   })
+
+  it('エクスポート時は生体認証設定を除外し、別端末へクレデンシャルを書き出さない', async () => {
+    const { saveAppSettings } = await import('~/utils/db')
+    const { createBackupSnapshotBlobParts } = await import('~/utils/backupData')
+    await saveAppSettings({
+      id: 'app-settings',
+      hasSeenTutorial: true,
+      lockEnabled: true,
+      pinHash: 'pin-hash-123',
+      biometricEnabled: true,
+      biometricCredentialId: 'secret-webauthn-cred',
+      maxAttempts: 5,
+      lockTimeout: 0,
+      darkMode: false,
+      darkModeSync: false,
+      backgroundImage: 'none',
+      dateChangeLine: 0,
+      language: 'ja',
+      calendarDisplay: { showExpense: true, showIncome: true, showMainTask: true, showTaskCount: true },
+      updated_at: date,
+    })
+
+    const exported = await createBackupData()
+    expect(exported.appSettings?.[0]).toMatchObject({
+      lockEnabled: true,
+      pinHash: 'pin-hash-123',
+      biometricEnabled: false,
+      biometricCredentialId: null,
+    })
+
+    const snapshot = await createBackupSnapshotBlobParts()
+    const snapshotJson = JSON.parse(await new Blob(snapshot.blobParts.filter((part): part is Blob => part !== null)).text())
+    expect(snapshotJson.appSettings?.[0]).toMatchObject({
+      lockEnabled: true,
+      pinHash: 'pin-hash-123',
+      biometricEnabled: false,
+      biometricCredentialId: null,
+    })
+  })
+
+  it.each(['merge', 'replace'] as const)('バックアップ復元（%s）時は旧バックアップ値・ローカル設定にかかわらず生体認証を常に無効化する', async (mode) => {
+    const { getAppSettings, saveAppSettings } = await import('~/utils/db')
+
+    // 1. 旧バックアップに biometricEnabled: true が含まれていても復元時は常に無効化される
+    await applyBackupData(prepareBackupData(fixture({
+      appSettings: [{
+        id: 'app-settings',
+        hasSeenTutorial: true,
+        lockEnabled: true,
+        pinHash: 'backup-pin-hash',
+        biometricEnabled: true,
+        biometricCredentialId: 'legacy-cred-id',
+        maxAttempts: 5,
+        lockTimeout: 0,
+        darkMode: false,
+        darkModeSync: false,
+        backgroundImage: 'none',
+        dateChangeLine: 0,
+        language: 'ja',
+        calendarDisplay: { showExpense: true, showIncome: true, showMainTask: true, showTaskCount: true },
+        updated_at: date.toISOString(),
+      }],
+    })), mode)
+
+    expect(await getAppSettings()).toMatchObject({
+      lockEnabled: true,
+      pinHash: 'backup-pin-hash',
+      biometricEnabled: false,
+      biometricCredentialId: null,
+    })
+
+    // 2. appSettingsを含まないバックアップ復元でも、同一端末の既存ローカル生体認証設定は無効化される
+    await saveAppSettings({
+      id: 'app-settings',
+      hasSeenTutorial: true,
+      lockEnabled: true,
+      pinHash: 'same-device-pin',
+      biometricEnabled: true,
+      biometricCredentialId: 'local-cred-id',
+      maxAttempts: 5,
+      lockTimeout: 0,
+      darkMode: false,
+      darkModeSync: false,
+      backgroundImage: 'none',
+      dateChangeLine: 0,
+      language: 'ja',
+      calendarDisplay: { showExpense: true, showIncome: true, showMainTask: true, showTaskCount: true },
+      updated_at: date,
+    })
+
+    await applyBackupData(prepareBackupData(fixture({ items: [], presets: [], appSettings: undefined })), mode)
+
+    expect(await getAppSettings()).toMatchObject({
+      lockEnabled: true,
+      pinHash: 'same-device-pin',
+      biometricEnabled: false,
+      biometricCredentialId: null,
+    })
+  })
 })

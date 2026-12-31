@@ -60,6 +60,16 @@ function serializePreset(raw: Preset): SerializedPreset {
   }
 }
 
+function sanitizeAppSettingsForBackup(row: AppSettings) {
+  return {
+    ...row,
+    // 生体認証設定は端末固有のためバックアップに含めない
+    biometricEnabled: false,
+    biometricCredentialId: null,
+    updated_at: isoDate(row.updated_at),
+  }
+}
+
 /** JSONとクラウドで同じ時点の支出・カテゴリ・プリセットを読み取る。 */
 export async function createBackupData(): Promise<BackupData> {
   const db = await getDB()
@@ -85,7 +95,7 @@ export async function createBackupData(): Promise<BackupData> {
     routines: routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
     routineLogs: routineLogs.map(row => ({ ...row, completed_at: row.completed_at ? isoDate(row.completed_at) : null })),
     dayTitles: dayTitles.map(row => ({ ...row, created_at: isoDate(row.created_at) })),
-    appSettings: appSettings.map(row => ({ ...row, updated_at: isoDate(row.updated_at) })),
+    appSettings: appSettings.map(sanitizeAppSettingsForBackup),
     healthData: healthData.map(row => ({ ...row, created_at: isoDate(row.created_at), updated_at: isoDate(row.updated_at) })),
     dailyActivities: dailyActivities.map(row => ({ ...row, firstOpenedAt: isoDate(row.firstOpenedAt) })),
   }
@@ -214,7 +224,7 @@ export async function createBackupSnapshotBlobParts(options: {
         + `,"routines":${JSON.stringify(routines.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
         + `,"routineLogs":${JSON.stringify(routineLogs.map(row => ({ ...row, completed_at: row.completed_at ? isoDate(row.completed_at) : null })))}`
         + `,"dayTitles":${JSON.stringify(dayTitles.map(row => ({ ...row, created_at: isoDate(row.created_at) })))}`
-        + `,"appSettings":${JSON.stringify(appSettings.map(row => ({ ...row, updated_at: isoDate(row.updated_at) })))}`
+        + `,"appSettings":${JSON.stringify(appSettings.map(sanitizeAppSettingsForBackup))}`
         + `,"healthData":${JSON.stringify(healthData.map(row => ({ ...row, created_at: isoDate(row.created_at), updated_at: isoDate(row.updated_at) })))}`
         + `,"dailyActivities":${JSON.stringify(dailyActivities.map(row => ({ ...row, firstOpenedAt: isoDate(row.firstOpenedAt) })))}`
         + '}'
@@ -584,13 +594,25 @@ export async function applyBackupData(
     for (const row of backup.settings) {
       await settings.put({
         ...row,
+        // バックアップ復元時は同一端末であっても生体認証を常に無効化する
+        biometricEnabled: false,
+        biometricCredentialId: null,
         expenseCategoryChartType: backup.categories
           ? categoryChartType(row.expenseCategoryChartType)
           : localSettings?.expenseCategoryChartType,
       })
     }
-    if (backup.categories && localSettings && !backup.settings.some(row => row.id === settingsId)) {
-      await settings.put({ ...localSettings, expenseCategoryChartType: 'doughnut' })
+    if (localSettings && !backup.settings.some(row => row.id === settingsId)) {
+      const needsChartTypeReset = Boolean(backup.categories)
+      const needsBiometricClear = Boolean(localSettings.biometricEnabled || localSettings.biometricCredentialId !== null)
+      if (needsChartTypeReset || needsBiometricClear) {
+        await settings.put({
+          ...localSettings,
+          biometricEnabled: false,
+          biometricCredentialId: null,
+          ...(needsChartTypeReset ? { expenseCategoryChartType: 'doughnut' as const } : {}),
+        })
+      }
     }
     for (const row of backup.health) await tx.objectStore('healthData').put(row)
     for (const row of backup.activities) await tx.objectStore('dailyActivities').put(row)
