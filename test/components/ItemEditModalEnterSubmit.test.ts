@@ -4,6 +4,7 @@ import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import ItemEditModal from '~/components/shared/ItemEditModal.vue'
+import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
 import { addItem, deleteDB, getItemById } from '~/utils/db'
 import { useItemsStore } from '~/stores/items'
 import {
@@ -21,13 +22,21 @@ function dispatchKeydown(
     key: string
     isComposing?: boolean
     keyCode?: number
+    repeat?: boolean
     shiftKey?: boolean
+    ctrlKey?: boolean
+    altKey?: boolean
+    metaKey?: boolean
   },
 ): KeyboardEvent {
   const event = new KeyboardEvent('keydown', {
     key: options.key,
     isComposing: options.isComposing ?? false,
+    repeat: options.repeat ?? false,
     shiftKey: options.shiftKey ?? false,
+    ctrlKey: options.ctrlKey ?? false,
+    altKey: options.altKey ?? false,
+    metaKey: options.metaKey ?? false,
     bubbles: true,
     cancelable: true,
   })
@@ -464,6 +473,170 @@ describe('ItemEditModal（Enter キー入力による確定とエッジケース
       const saved = await getItemById('edit-footer-save')
       expect(saved?.title).toBe('ボタン保存後')
     })
+
+    wrapper.unmount()
+  })
+
+  it('修飾キー併用 Enter（Shift+Enter 等）や長押し（repeat: true）は暗黙送信を抑止して未保存とする', async () => {
+    const expense = createExpenseItem({
+      id: 'edit-modifier-enter',
+      title: '修飾キー編集前',
+      amount: 1000,
+      scheduled_at: new Date(2026, 11, 15, 12, 0),
+    })
+    await addItem(expense)
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: expense },
+      attachTo: document.body,
+    })
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+    await nextTick()
+
+    const titleInput = document.body.querySelector<HTMLInputElement>('#edit-title')!
+    const amountInput = document.body.querySelector<HTMLInputElement>('#edit-amount')!
+    titleInput.value = '修飾キー編集後'
+    titleInput.dispatchEvent(new Event('input'))
+    amountInput.value = '2000'
+    amountInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    const titleShiftEnter = dispatchKeydown(titleInput, { key: 'Enter', keyCode: 13, shiftKey: true })
+    const titleRepeatEnter = dispatchKeydown(titleInput, { key: 'Enter', keyCode: 13, repeat: true })
+    const amountShiftEnter = dispatchKeydown(amountInput, { key: 'Enter', keyCode: 13, shiftKey: true })
+    const amountMetaEnter = dispatchKeydown(amountInput, { key: 'Enter', keyCode: 13, metaKey: true })
+    const amountRepeatEnter = dispatchKeydown(amountInput, { key: 'Enter', keyCode: 13, repeat: true })
+    await nextTick()
+
+    expect(titleShiftEnter.defaultPrevented).toBe(true)
+    expect(titleRepeatEnter.defaultPrevented).toBe(true)
+    expect(amountShiftEnter.defaultPrevented).toBe(true)
+    expect(amountMetaEnter.defaultPrevented).toBe(true)
+    expect(amountRepeatEnter.defaultPrevented).toBe(true)
+    expect((await getItemById('edit-modifier-enter'))?.title).toBe('修飾キー編集前')
+    expect((await getItemById('edit-modifier-enter'))?.amount).toBe(1000)
+    expect(wrapper.emitted('close')).toBeFalsy()
+
+    wrapper.unmount()
+  })
+
+  it('compositionend 直後に isComposing: false, keyCode: 13 で届く確定 Enter を抑止し、次の Enter で保存できる', async () => {
+    const todo = createDateTimeTodo({ id: 'edit-post-comp-enter', title: '変換前' })
+    await addItem(todo)
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: todo },
+      attachTo: document.body,
+    })
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+    await nextTick()
+
+    const titleInput = document.body.querySelector<HTMLInputElement>('#edit-title')!
+    titleInput.value = '変換後タイトル'
+    titleInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    titleInput.dispatchEvent(new Event('compositionstart'))
+    titleInput.dispatchEvent(new Event('compositionend'))
+    const postCompEnter = dispatchKeydown(titleInput, { key: 'Enter', isComposing: false, keyCode: 13 })
+    await nextTick()
+
+    expect(postCompEnter.defaultPrevented).toBe(true)
+    expect((await getItemById('edit-post-comp-enter'))?.title).toBe('変換前')
+    expect(wrapper.emitted('close')).toBeFalsy()
+
+    dispatchKeydown(titleInput, { key: 'Enter', isComposing: false, keyCode: 13 })
+    await vi.waitFor(async () => {
+      expect((await getItemById('edit-post-comp-enter'))?.title).toBe('変換後タイトル')
+    })
+    expect(wrapper.emitted('close')).toBeTruthy()
+
+    wrapper.unmount()
+  })
+
+  it('電卓表示中の Enter はキャプチャフェーズで横取りされ、背後フォーム入力欄へ到達しない', async () => {
+    const expense = createExpenseItem({
+      id: 'edit-calc-capture',
+      title: 'キャプチャ確認',
+      amount: 500,
+      scheduled_at: new Date(2026, 11, 15, 15, 0),
+    })
+    await addItem(expense)
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: expense },
+      attachTo: document.body,
+    })
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+    await nextTick()
+
+    document.body.querySelector<HTMLButtonElement>('.calculator-button')!.click()
+    await nextTick()
+
+    const amountInput = document.body.querySelector<HTMLInputElement>('#edit-amount')!
+    const childListener = vi.fn()
+    amountInput.addEventListener('keydown', childListener)
+
+    const enterEvent = dispatchKeydown(amountInput, { key: 'Enter', keyCode: 13 })
+    const postCompEvent = dispatchKeydown(amountInput, { key: 'Enter', isComposing: false, keyCode: 229 })
+    await nextTick()
+
+    expect(enterEvent.defaultPrevented).toBe(true)
+    expect(postCompEvent.defaultPrevented).toBe(true)
+    expect(childListener).not.toHaveBeenCalled()
+    expect(wrapper.emitted('close')).toBeFalsy()
+
+    amountInput.removeEventListener('keydown', childListener)
+    wrapper.unmount()
+  })
+
+  it('写真ギャラリー表示中・食事AI処理中・食事メモ textarea では Enter で誤保存しない', async () => {
+    const mealTodo = {
+      ...createMealItem({ id: 'edit-guards-enter', title: '昼食', scheduled_at: new Date(2026, 11, 15, 12, 0) }),
+      photos: ['data:image/png;base64,AAA'],
+    }
+    await addItem(mealTodo)
+    const wrapper = await mountSuspended(ItemEditModal, {
+      props: { item: mealTodo },
+      attachTo: document.body,
+    })
+    const itemsStore = useItemsStore()
+    await itemsStore.fetchItems({ force: true })
+    await nextTick()
+
+    const titleInput = document.body.querySelector<HTMLInputElement>('#edit-title')!
+    titleInput.value = '変更タイトル'
+    titleInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // 食事メモ textarea で Enter → 保存されない
+    const mealMemoTextarea = document.body.querySelector<HTMLTextAreaElement>('.meal-log-form textarea')!
+    mealMemoTextarea.value = 'メモ変更'
+    mealMemoTextarea.dispatchEvent(new Event('input'))
+    dispatchKeydown(mealMemoTextarea, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect((await getItemById('edit-guards-enter'))?.title).toBe('昼食')
+
+    // 食事 AI 処理中（isMealAiBusy = true）はタイトル欄 Enter でも保存されない
+    wrapper.findComponent(MealAiEstimator).vm.$emit('busy-change', true)
+    await nextTick()
+    const busyEnter = dispatchKeydown(titleInput, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(busyEnter.defaultPrevented).toBe(true)
+    expect((await getItemById('edit-guards-enter'))?.title).toBe('昼食')
+    wrapper.findComponent(MealAiEstimator).vm.$emit('busy-change', false)
+    await nextTick()
+
+    // 写真ギャラリー表示中は Enter で preventDefault され保存されない
+    const openGalleryBtn = Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.includes('アルバムを表示')) as HTMLButtonElement
+    openGalleryBtn.click()
+    await nextTick()
+
+    const galleryEnter = dispatchKeydown(titleInput, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(galleryEnter.defaultPrevented).toBe(true)
+    expect((await getItemById('edit-guards-enter'))?.title).toBe('昼食')
+    expect(wrapper.emitted('close')).toBeFalsy()
 
     wrapper.unmount()
   })

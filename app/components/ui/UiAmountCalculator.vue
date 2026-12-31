@@ -3,7 +3,7 @@
  * 金額入力向けの簡易電卓モーダル
  */
 import { backspaceCalculatorExpression, evaluateCalculatorExpression } from '~/utils/calculator'
-import { isImeComposingEvent } from '~/utils/keyboard'
+import { isImeComposingEvent, isPostCompositionEnterEvent } from '~/utils/keyboard'
 
 const props = defineProps<{
   show: boolean
@@ -40,11 +40,11 @@ watch(
     if (show) {
       display.value = String(props.initialValue ?? 0)
       hasError.value = false
-      window.addEventListener('keydown', handleKeydown)
+      window.addEventListener('keydown', handleKeydown, true)
       return
     }
 
-    window.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('keydown', handleKeydown, true)
   },
   { immediate: true },
 )
@@ -52,7 +52,7 @@ watch(
 onBeforeUnmount(() => {
   if (!import.meta.client)
     return
-  window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('keydown', handleKeydown, true)
 })
 
 /**
@@ -75,18 +75,25 @@ function handleButtonClick(token: string) {
 }
 
 /**
- * キーボード入力を処理
+ * キーボード入力を処理（キャプチャフェーズで背後フォームの入力欄より先に横取り）
  */
 function handleKeydown(event: KeyboardEvent) {
   if (!props.show)
     return
 
-  if (isImeComposingEvent(event))
+  if (isImeComposingEvent(event)) {
+    if (isPostCompositionEnterEvent(event)) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
     return
+  }
 
   const key = event.key
 
   if (key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
     emit('close')
     return
   }
@@ -94,7 +101,9 @@ function handleKeydown(event: KeyboardEvent) {
   if (key === 'Enter') {
     event.preventDefault()
     event.stopPropagation()
-    calculate()
+    if (!event.repeat && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      calculate()
+    }
     return
   }
 

@@ -4,6 +4,8 @@ import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import ItemForm from '~/components/DailyView/ItemForm.vue'
+import MealAiEstimator from '~/components/shared/MealAiEstimator.vue'
+import UiPhotoUpload from '~/components/ui/UiPhotoUpload.vue'
 import TodosPage from '~/pages/todos.vue'
 import { addItem, deleteDB, getAllItems } from '~/utils/db'
 import { useItemsStore } from '~/stores/items'
@@ -17,13 +19,21 @@ function dispatchKeydown(
     key: string
     isComposing?: boolean
     keyCode?: number
+    repeat?: boolean
     shiftKey?: boolean
+    ctrlKey?: boolean
+    altKey?: boolean
+    metaKey?: boolean
   },
 ): KeyboardEvent {
   const event = new KeyboardEvent('keydown', {
     key: options.key,
     isComposing: options.isComposing ?? false,
+    repeat: options.repeat ?? false,
     shiftKey: options.shiftKey ?? false,
+    ctrlKey: options.ctrlKey ?? false,
+    altKey: options.altKey ?? false,
+    metaKey: options.metaKey ?? false,
     bubbles: true,
     cancelable: true,
   })
@@ -333,6 +343,165 @@ describe('ItemForm（Enter キー入力による確定とエッジケース）',
     })
 
     expect(wrapper.text()).toContain('TODO画面からEnter追加')
+    wrapper.unmount()
+  })
+
+  it('修飾キー併用 Enter（Shift+Enter 等）や長押し（repeat: true）は暗黙送信を抑止して未保存とする', async () => {
+    const wrapper = await mountSuspended(ItemForm, {
+      props: { date: '2026-12-15' },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    await wrapper.find('.type-expense').trigger('click')
+    await nextTick()
+
+    const titleInput = wrapper.find<HTMLInputElement>('#title')
+    const amountInput = wrapper.find<HTMLInputElement>('#amount')
+    await titleInput.setValue('修飾キーテスト')
+    await amountInput.setValue('500')
+
+    const titleShiftEnter = dispatchKeydown(titleInput.element, { key: 'Enter', keyCode: 13, shiftKey: true })
+    const titleRepeatEnter = dispatchKeydown(titleInput.element, { key: 'Enter', keyCode: 13, repeat: true })
+    const amountShiftEnter = dispatchKeydown(amountInput.element, { key: 'Enter', keyCode: 13, shiftKey: true })
+    const amountCtrlEnter = dispatchKeydown(amountInput.element, { key: 'Enter', keyCode: 13, ctrlKey: true })
+    const amountRepeatEnter = dispatchKeydown(amountInput.element, { key: 'Enter', keyCode: 13, repeat: true })
+    await nextTick()
+
+    expect(titleShiftEnter.defaultPrevented).toBe(true)
+    expect(titleRepeatEnter.defaultPrevented).toBe(true)
+    expect(amountShiftEnter.defaultPrevented).toBe(true)
+    expect(amountCtrlEnter.defaultPrevented).toBe(true)
+    expect(amountRepeatEnter.defaultPrevented).toBe(true)
+    expect(await getAllItems()).toHaveLength(0)
+
+    wrapper.unmount()
+  })
+
+  it('compositionend 直後に isComposing: false, keyCode: 13 で届く確定 Enter を抑止し、次の Enter で確定できる', async () => {
+    const wrapper = await mountSuspended(ItemForm, {
+      props: { date: '2026-12-15' },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const titleInput = wrapper.find<HTMLInputElement>('#title')
+    await titleInput.setValue('漢字変換確定')
+
+    titleInput.element.dispatchEvent(new Event('compositionstart'))
+    titleInput.element.dispatchEvent(new Event('compositionend'))
+    const postCompEnter = dispatchKeydown(titleInput.element, { key: 'Enter', isComposing: false, keyCode: 13 })
+    await nextTick()
+
+    expect(postCompEnter.defaultPrevented).toBe(true)
+    expect(await getAllItems()).toHaveLength(0)
+
+    // 続けて通常 Enter を押せば作成される
+    dispatchKeydown(titleInput.element, { key: 'Enter', isComposing: false, keyCode: 13 })
+    await vi.waitFor(async () => {
+      const saved = await getAllItems()
+      expect(saved).toHaveLength(1)
+      expect(saved[0]?.title).toBe('漢字変換確定')
+    })
+
+    wrapper.unmount()
+  })
+
+  it('電卓表示中の Enter はキャプチャフェーズで横取りされ、背後フォーム入力欄へ到達しない', async () => {
+    const wrapper = await mountSuspended(ItemForm, {
+      props: { date: '2026-12-15' },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    await wrapper.find('.type-expense').trigger('click')
+    await nextTick()
+    await wrapper.find<HTMLInputElement>('#title').setValue('キャプチャ確認')
+    await wrapper.find('.calculator-button').trigger('click')
+    await nextTick()
+
+    const amountInput = wrapper.find<HTMLInputElement>('#amount').element
+    const childListener = vi.fn()
+    amountInput.addEventListener('keydown', childListener)
+
+    const enterEvent = dispatchKeydown(amountInput, { key: 'Enter', keyCode: 13 })
+    const postCompEvent = dispatchKeydown(amountInput, { key: 'Enter', isComposing: false, keyCode: 229 })
+    await nextTick()
+
+    expect(enterEvent.defaultPrevented).toBe(true)
+    expect(postCompEvent.defaultPrevented).toBe(true)
+    expect(childListener).not.toHaveBeenCalled()
+    expect(await getAllItems()).toHaveLength(0)
+
+    amountInput.removeEventListener('keydown', childListener)
+    wrapper.unmount()
+  })
+
+  it('写真ギャラリー表示中・食事AI処理中・食事メモ textarea では Enter で誤送信しない', async () => {
+    const wrapper = await mountSuspended(ItemForm, {
+      props: { date: '2026-12-15' },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const titleInput = wrapper.find<HTMLInputElement>('#title')
+    await titleInput.setValue('ガード確認アイテム')
+
+    // 食事ログを開き、食事メモ textarea で Enter → 送信されない
+    await wrapper.find('.meal-log-toggle').trigger('click')
+    await nextTick()
+    const mealMemoTextarea = wrapper.find<HTMLTextAreaElement>('.meal-log-form textarea')
+    await mealMemoTextarea.setValue('1行目メモ')
+    dispatchKeydown(mealMemoTextarea.element, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(await getAllItems()).toHaveLength(0)
+
+    // 食事 AI 処理中（isMealAiBusy = true）はタイトル欄 Enter でも送信されない
+    wrapper.findComponent(MealAiEstimator).vm.$emit('busy-change', true)
+    await nextTick()
+    const busyEnter = dispatchKeydown(titleInput.element, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(busyEnter.defaultPrevented).toBe(true)
+    expect(await getAllItems()).toHaveLength(0)
+    wrapper.findComponent(MealAiEstimator).vm.$emit('busy-change', false)
+    await nextTick()
+
+    // 写真ギャラリー表示中は Enter で preventDefault され送信されない
+    wrapper.findComponent(UiPhotoUpload).vm.$emit('photo-added', 'data:image/png;base64,AAA')
+    await nextTick()
+    const openGalleryBtn = wrapper.findAll('button').find(b => b.text().includes('アルバムを表示'))!
+    await openGalleryBtn.trigger('click')
+    await nextTick()
+
+    const galleryEnter = dispatchKeydown(titleInput.element, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(galleryEnter.defaultPrevented).toBe(true)
+    expect(await getAllItems()).toHaveLength(0)
+
+    wrapper.unmount()
+  })
+
+  it('/todos モードで「日付のみ」選択時に日付が空のままだと Enter でも required バリデーションで作成されない', async () => {
+    const wrapper = await mountSuspended(ItemForm, {
+      props: { todoOnly: true, defaultScheduleMode: 'none' },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const dateOnlyBtn = wrapper.findAll('.mode-btn').find(b => b.text().includes('日付のみ'))!
+    await dateOnlyBtn.trigger('click')
+    await nextTick()
+
+    const dateInput = wrapper.find<HTMLInputElement>('#form-target-date')
+    await dateInput.setValue('')
+    const titleInput = wrapper.find<HTMLInputElement>('#title')
+    await titleInput.setValue('日付未入力TODO')
+    await nextTick()
+
+    dispatchKeydown(titleInput.element, { key: 'Enter', keyCode: 13 })
+    await nextTick()
+    expect(await getAllItems()).toHaveLength(0)
+
     wrapper.unmount()
   })
 })

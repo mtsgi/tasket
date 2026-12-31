@@ -30,7 +30,7 @@ import {
 } from '~/utils/itemSchedule'
 import {
   isEnterSubmitEvent,
-  isPostCompositionEnterEvent,
+  shouldPreventEnterImplicitSubmit,
   submitFormElement,
 } from '~/utils/keyboard'
 
@@ -289,8 +289,14 @@ function selectType(newType: ItemType) {
  * タイトル・金額入力欄での Enter キー確定処理
  */
 function handleEnterSubmit(event: KeyboardEvent) {
-  if (showCalculator.value || showPhotoGallery.value) return
-  if (isPostCompositionEnterEvent(event)) {
+  if (showCalculator.value) return
+  if (showPhotoGallery.value) {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault()
+    }
+    return
+  }
+  if (shouldPreventEnterImplicitSubmit(event)) {
     event.preventDefault()
     return
   }
