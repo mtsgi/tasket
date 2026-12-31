@@ -158,4 +158,48 @@ class BiometricAuthHelperTest {
         assertNull(nulls.subtitle)
         assertEquals(BiometricAuthHelper.DEFAULT_NEGATIVE_BUTTON_TEXT, nulls.negativeButtonText)
     }
+
+    @Test
+    fun `canShowBiometricPrompt requires resumed non-finishing non-destroyed activity without saved state`() {
+        assertTrue(
+            BiometricAuthHelper.canShowBiometricPrompt(
+                isFinishing = false,
+                isDestroyed = false,
+                isStateSaved = false,
+                isAtLeastResumed = true,
+            ),
+        )
+        assertFalse(
+            BiometricAuthHelper.canShowBiometricPrompt(
+                isFinishing = false,
+                isDestroyed = false,
+                isStateSaved = true,
+                isAtLeastResumed = true,
+            ),
+        )
+        assertFalse(
+            BiometricAuthHelper.canShowBiometricPrompt(
+                isFinishing = false,
+                isDestroyed = false,
+                isStateSaved = false,
+                isAtLeastResumed = false,
+            ),
+        )
+        assertFalse(
+            BiometricAuthHelper.canShowBiometricPrompt(
+                isFinishing = true,
+                isDestroyed = false,
+                isStateSaved = false,
+                isAtLeastResumed = true,
+            ),
+        )
+        assertFalse(
+            BiometricAuthHelper.canShowBiometricPrompt(
+                isFinishing = false,
+                isDestroyed = true,
+                isStateSaved = false,
+                isAtLeastResumed = true,
+            ),
+        )
+    }
 }

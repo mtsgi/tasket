@@ -180,4 +180,17 @@ object BiometricAuthHelper {
             negativeButtonText = resolvedNegative,
         )
     }
+
+    /**
+     * FragmentActivity / FragmentManager が BiometricPrompt.authenticate() を安全に実行できる状態か判定する。
+     * isStateSaved == true のまま authenticate() を呼ぶと例外もコールバックも発行されずサイレント復帰するため事前遮断する。
+     */
+    fun canShowBiometricPrompt(
+        isFinishing: Boolean,
+        isDestroyed: Boolean,
+        isStateSaved: Boolean,
+        isAtLeastResumed: Boolean,
+    ): Boolean {
+        return !isFinishing && !isDestroyed && !isStateSaved && isAtLeastResumed
+    }
 }

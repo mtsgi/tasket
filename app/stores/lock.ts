@@ -127,7 +127,7 @@ export const useLockStore = defineStore('lock', {
         return normalized
       }
       this.androidBiometricStatus = status
-      this.androidBiometricEnabled = this.isLockConfigured && status.available && status.enabled
+      this.androidBiometricEnabled = this.isLockConfigured && status.enabled
       return status
     },
 

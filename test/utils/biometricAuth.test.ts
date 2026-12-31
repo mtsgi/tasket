@@ -154,10 +154,35 @@ describe('app/utils/biometricAuth', () => {
     })
   })
 
+  it('getAndroidBiometricStatus は一時的なセンサー利用不可（hw_unavailable 等）時も登録状態 enabled を保持する', async () => {
+    const hwUnavailablePlugin = createMockPlugin({
+      getStatus: vi.fn().mockResolvedValue({
+        available: false,
+        status: 'hw_unavailable',
+        enabled: true,
+        autoDisabled: false,
+        platform: 'android',
+      }),
+    })
+    expect(await getAndroidBiometricStatus(hwUnavailablePlugin)).toEqual({
+      available: false,
+      status: 'hw_unavailable',
+      enabled: true,
+      autoDisabled: false,
+      platform: 'android',
+    })
+  })
+
   it('extractBiometricErrorCode と isCancelBiometricError が各種エラー形式を安全に判定する', () => {
     expect(extractBiometricErrorCode({ code: 'user_canceled' })).toBe('USER_CANCELED')
     expect(extractBiometricErrorCode({ data: { errorCode: 'LOCKOUT_PERMANENT' } })).toBe('LOCKOUT_PERMANENT')
     expect(extractBiometricErrorCode(new Error('Biometric failed: NOT_ENROLLED'))).toBe('NOT_ENROLLED')
+    // 短いコード（LOCKOUT / UNAVAILABLE）より長いコードが優先一致すること
+    expect(extractBiometricErrorCode(new Error('Biometric failed: LOCKOUT_PERMANENT'))).toBe('LOCKOUT_PERMANENT')
+    expect(extractBiometricErrorCode(new Error('Biometric failed: ACTIVITY_UNAVAILABLE'))).toBe('ACTIVITY_UNAVAILABLE')
+    expect(extractBiometricErrorCode(new Error('Biometric failed: HW_UNAVAILABLE'))).toBe('HW_UNAVAILABLE')
+    expect(extractBiometricErrorCode(new Error('Biometric failed: LOCKOUT'))).toBe('LOCKOUT')
+    expect(extractBiometricErrorCode(new Error('Biometric failed: UNAVAILABLE'))).toBe('UNAVAILABLE')
     expect(extractBiometricErrorCode(null)).toBe('UNKNOWN')
 
     expect(isCancelBiometricError('USER_CANCELED')).toBe(true)

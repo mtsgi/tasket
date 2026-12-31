@@ -7,6 +7,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -47,7 +48,38 @@ class BiometricAuthPlugin : Plugin() {
         } else {
             editor.remove(BiometricAuthHelper.KEY_ENABLED)
         }
-        editor.commit()
+        editor.apply()
+    }
+
+    private fun isActivityReadyForPrompt(hostActivity: FragmentActivity?): Boolean {
+        if (hostActivity == null) return false
+        return BiometricAuthHelper.canShowBiometricPrompt(
+            isFinishing = hostActivity.isFinishing,
+            isDestroyed = hostActivity.isDestroyed,
+            isStateSaved = hostActivity.supportFragmentManager.isStateSaved,
+            isAtLeastResumed = hostActivity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+        )
+    }
+
+    private fun cancelActivePromptSafely() {
+        val promptToCancel = synchronized(promptLock) {
+            val current = activePrompt
+            activePrompt = null
+            isAuthenticating.set(false)
+            current
+        } ?: return
+
+        try {
+            ContextCompat.getMainExecutor(context).execute {
+                try {
+                    promptToCancel.cancelAuthentication()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to cancel active BiometricPrompt: ${e.javaClass.simpleName}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to schedule BiometricPrompt cancellation: ${e.javaClass.simpleName}")
+        }
     }
 
     private fun checkAvailability(): BiometricAuthHelper.AvailabilityInfo {
@@ -56,16 +88,7 @@ class BiometricAuthPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
-        synchronized(promptLock) {
-            try {
-                activePrompt?.cancelAuthentication()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to cancel BiometricPrompt on destroy: ${e.javaClass.simpleName}")
-            } finally {
-                activePrompt = null
-                isAuthenticating.set(false)
-            }
-        }
+        cancelActivePromptSafely()
         super.handleOnDestroy()
     }
 
@@ -181,10 +204,12 @@ class BiometricAuthPlugin : Plugin() {
 
     /**
      * アプリ側の生体認証登録フラグを無効化（削除）する。
+     * 進行中のプロンプトがある場合は併せてキャンセルする。
      */
     @PluginMethod
     fun disable(call: PluginCall) {
         try {
+            cancelActivePromptSafely()
             setRegistered(false)
             call.resolve(JSObject().put("enabled", false))
         } catch (e: Exception) {
@@ -214,7 +239,7 @@ class BiometricAuthPlugin : Plugin() {
         }
 
         val hostActivity = activity as? FragmentActivity
-        if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
+        if (!isActivityReadyForPrompt(hostActivity)) {
             isAuthenticating.set(false)
             call.reject(
                 "Host activity is not available",
@@ -226,6 +251,7 @@ class BiometricAuthPlugin : Plugin() {
             return
         }
 
+        val readyActivity = hostActivity!!
         val texts = BiometricAuthHelper.resolvePromptTexts(
             title = call.getString("title"),
             subtitle = call.getString("subtitle"),
@@ -265,8 +291,8 @@ class BiometricAuthPlugin : Plugin() {
             isAuthenticating.set(false)
         }
 
-        hostActivity.runOnUiThread {
-            if (hostActivity.isFinishing || hostActivity.isDestroyed) {
+        readyActivity.runOnUiThread {
+            if (!isActivityReadyForPrompt(readyActivity)) {
                 finishLock()
                 if (callCompleted.compareAndSet(false, true)) {
                     call.reject(
@@ -281,9 +307,9 @@ class BiometricAuthPlugin : Plugin() {
             }
 
             try {
-                val executor = ContextCompat.getMainExecutor(hostActivity)
+                val executor = ContextCompat.getMainExecutor(readyActivity)
                 val prompt = BiometricPrompt(
-                    hostActivity,
+                    readyActivity,
                     executor,
                     object : BiometricPrompt.AuthenticationCallback() {
                         override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {

@@ -311,6 +311,10 @@ export default {
   '生体認証を有効化するための本人確認': 'Verify your identity to enable biometric authentication',
   '指紋認証・顔認証でTasketのロックを解除': 'Unlock Tasket with fingerprint or face authentication',
   'PINコードを使用': 'Use PIN code',
+  '生体認証が一時的にロックされています。しばらく待ってから再度お試しください':
+    'Biometric authentication is temporarily locked. Please wait and try again',
+  '生体認証がロックされています。端末の画面ロック解除後に再度お試しください':
+    'Biometric authentication is locked. Please unlock your device screen and try again',
 
   // Preset management
   'プリセット管理': 'Preset Management',

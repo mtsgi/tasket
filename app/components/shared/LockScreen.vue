@@ -17,9 +17,11 @@ const { t } = useI18n()
 // UI状態
 const errorMessage = ref<string>('')
 const isVerifying = ref(false)
-const showError = ref(false)
+// PIN検証失敗時のみ true にして PinInput のシェイク＋入力クリア演出を発火させる（生体認証エラーと分離）
+const showPinError = ref(false)
 const isBiometricAvailable = ref(false)
 const hasAutoPrompted = ref(false)
+let isUnmounted = false
 let errorClearTimer: ReturnType<typeof setTimeout> | null = null
 
 function clearErrorTimer() {
@@ -32,10 +34,9 @@ function clearErrorTimer() {
 function setErrorMessage(message: string, autoClearMs?: number) {
   clearErrorTimer()
   errorMessage.value = message
-  showError.value = true
   if (autoClearMs && autoClearMs > 0) {
     errorClearTimer = setTimeout(() => {
-      showError.value = false
+      if (isUnmounted) return
       errorMessage.value = ''
       errorClearTimer = null
     }, autoClearMs)
@@ -51,13 +52,14 @@ async function handlePinComplete(pin: string) {
   clearErrorTimer()
   isVerifying.value = true
   errorMessage.value = ''
-  showError.value = false
+  showPinError.value = false
 
   try {
     const isValid = await lockStore.verifyPin(pin)
+    if (isUnmounted) return
 
     if (!isValid) {
-      showError.value = true
+      showPinError.value = true
       const remainingAttempts = lockStore.maxAttempts - lockStore.failedAttempts
 
       if (remainingAttempts > 0) {
@@ -69,11 +71,14 @@ async function handlePinComplete(pin: string) {
     }
   }
   catch {
-    showError.value = true
+    if (isUnmounted) return
+    showPinError.value = true
     errorMessage.value = t('認証エラーが発生しました')
   }
   finally {
-    isVerifying.value = false
+    if (!isUnmounted) {
+      isVerifying.value = false
+    }
   }
 }
 
@@ -92,16 +97,18 @@ async function tryAndroidBiometric() {
       subtitle: t('指紋認証・顔認証でTasketのロックを解除'),
       negativeButtonText: t('PINコードを使用'),
     })
+    if (isUnmounted) return
 
     if (result.ok) {
       errorMessage.value = ''
-      showError.value = false
+      showPinError.value = false
       lockStore.unlock()
       return
     }
 
-    // ユーザーキャンセル・NegativeButton（「PINコードを使用」）はエラー表示せず静かにPIN入力へ戻す
-    if (result.isCancel) {
+    // ユーザーキャンセル・NegativeButton（「PINコードを使用」）・バックグラウンド遷移（ACTIVITY_UNAVAILABLE）は
+    // エラー表示せず静かにPIN入力へ戻す
+    if (result.isCancel || result.errorCode === 'ACTIVITY_UNAVAILABLE') {
       return
     }
 
@@ -142,7 +149,9 @@ async function tryAndroidBiometric() {
     setErrorMessage(t('生体認証に失敗しました'), 3000)
   }
   finally {
-    isVerifying.value = false
+    if (!isUnmounted) {
+      isVerifying.value = false
+    }
   }
 }
 
@@ -182,19 +191,23 @@ async function tryBiometric() {
         allowCredentials,
       },
     })
+    if (isUnmounted) return
 
     if (credential) {
       errorMessage.value = ''
-      showError.value = false
+      showPinError.value = false
       lockStore.unlock()
     }
   }
   catch {
+    if (isUnmounted) return
     // ユーザーがキャンセルした場合やエラー時
     setErrorMessage(t('生体認証に失敗しました'), 3000)
   }
   finally {
-    isVerifying.value = false
+    if (!isUnmounted) {
+      isVerifying.value = false
+    }
   }
 }
 
@@ -206,6 +219,8 @@ async function checkBiometricAvailability() {
 
   if (isAndroidBiometricSupportedPlatform()) {
     const status = await lockStore.refreshAndroidBiometricStatus()
+    if (isUnmounted) return
+
     isBiometricAvailable.value = status.available && status.enabled
     if (status.autoDisabled) {
       setErrorMessage(t('端末の生体認証設定が変更されたため、生体認証を無効化しました。PINコードで解除してください'))
@@ -222,9 +237,11 @@ async function checkBiometricAvailability() {
   if (window.PublicKeyCredential) {
     try {
       const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+      if (isUnmounted) return
       isBiometricAvailable.value = available && lockStore.biometricEnabled
     }
     catch {
+      if (isUnmounted) return
       isBiometricAvailable.value = false
     }
   }
@@ -235,6 +252,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   clearErrorTimer()
 })
 </script>
@@ -274,7 +292,7 @@ onUnmounted(() => {
       <PinInput
         ref="pinInputRef"
         :disabled="isVerifying || !lockStore.canAttempt"
-        :error="showError"
+        :error="showPinError"
         @complete="handlePinComplete"
       />
 

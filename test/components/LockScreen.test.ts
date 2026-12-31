@@ -26,7 +26,7 @@ function stubOptions() {
         PinInput: {
           props: ['disabled', 'error'],
           emits: ['complete'],
-          template: '<div data-testid="pin-input-stub" :data-disabled="String(disabled)" />',
+          template: '<div data-testid="pin-input-stub" :data-disabled="String(disabled)" :data-error="String(error)" />',
         },
         UiButton: {
           props: ['disabled', 'variant'],
@@ -93,6 +93,7 @@ describe('LockScreen.vue biometric authentication', () => {
     expect(lockStore.failedAttempts).toBe(0)
     expect(wrapper.find('.lock-screen__error').exists()).toBe(false)
     expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-disabled')).toBe('false')
+    expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-error')).toBe('false')
 
     // 生体認証ボタンから手動再試行で解除できる
     const button = wrapper.find('[data-testid="biometric-unlock-button"]')
@@ -106,7 +107,32 @@ describe('LockScreen.vue biometric authentication', () => {
     wrapper.unmount()
   })
 
-  it('Android版でロックアウト時は専用エラーを表示し、PIN試行回数非加算のままPIN入力可能とする', async () => {
+  it('Android版でACTIVITY_UNAVAILABLE時はエラー表示せず静かにPIN入力へフォールバックする', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+    lockStore.isLocked = true
+
+    mockAuthenticateAndroid.mockResolvedValueOnce({
+      ok: false,
+      errorCode: 'ACTIVITY_UNAVAILABLE',
+      isCancel: false,
+      autoDisabled: false,
+    })
+
+    const wrapper = await mountSuspended(LockScreen, stubOptions())
+    await flushPromises()
+
+    expect(lockStore.isLocked).toBe(true)
+    expect(wrapper.find('.lock-screen__error').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-disabled')).toBe('false')
+    expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-error')).toBe('false')
+
+    wrapper.unmount()
+  })
+
+  it('Android版でロックアウト時は専用エラーを表示しつつPinInputのerror演出を発火させずPIN入力可能とする', async () => {
     const lockStore = useLockStore()
     lockStore.$reset()
     lockStore.enabled = true
@@ -127,8 +153,62 @@ describe('LockScreen.vue biometric authentication', () => {
     expect(lockStore.failedAttempts).toBe(0)
     expect(wrapper.find('.lock-screen__error').text()).toContain('一時的にロック')
     expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-disabled')).toBe('false')
+    // 生体認証エラーでは PinInput の error prop（シェイク＋500ms後クリア）を発火させない
+    expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-error')).toBe('false')
 
     wrapper.unmount()
+  })
+
+  it('Android版で一時的なセンサー利用不可（hw_unavailable + enabled: true）時は生体認証を起動せずPINのみ表示する', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+    lockStore.isLocked = true
+
+    mockGetAndroidStatus.mockResolvedValueOnce({
+      available: false,
+      status: 'hw_unavailable',
+      enabled: true,
+      autoDisabled: false,
+      platform: 'android',
+    })
+
+    const wrapper = await mountSuspended(LockScreen, stubOptions())
+    await flushPromises()
+
+    expect(mockAuthenticateAndroid).not.toHaveBeenCalled()
+    expect(lockStore.androidBiometricEnabled).toBe(true)
+    expect(wrapper.find('[data-testid="biometric-unlock-button"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('アンマウント後にステータス取得が完了しても生体認証プロンプトを起動しない', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+    lockStore.isLocked = true
+
+    let resolveStatus!: (value: AndroidBiometricStatusResult) => void
+    mockGetAndroidStatus.mockReturnValueOnce(new Promise<AndroidBiometricStatusResult>((resolve) => {
+      resolveStatus = resolve
+    }))
+
+    const wrapper = await mountSuspended(LockScreen, stubOptions())
+    wrapper.unmount()
+
+    resolveStatus({
+      available: true,
+      status: 'available',
+      enabled: true,
+      autoDisabled: false,
+      platform: 'android',
+    })
+    await flushPromises()
+
+    expect(mockAuthenticateAndroid).not.toHaveBeenCalled()
   })
 
   it('Android版で端末の生体情報未登録化（autoDisabled）検知時は生体ボタンを非表示にしてPIN誘導する', async () => {
@@ -154,6 +234,7 @@ describe('LockScreen.vue biometric authentication', () => {
     expect(lockStore.androidBiometricEnabled).toBe(false)
     expect(wrapper.find('[data-testid="biometric-unlock-button"]').exists()).toBe(false)
     expect(wrapper.find('.lock-screen__error').text()).toContain('PINコードで解除')
+    expect(wrapper.find('[data-testid="pin-input-stub"]').attributes('data-error')).toBe('false')
 
     wrapper.unmount()
   })

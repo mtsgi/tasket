@@ -155,6 +155,161 @@ describe('settings.vue biometric settings (Android / Web)', () => {
     wrapper.unmount()
   })
 
+  it('Android版で有効化時のNOT_ENROLLED失敗では利用不可バナーのみ表示し警告を二重表示しない', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+
+    mockGetAndroidStatus
+      .mockResolvedValueOnce({
+        available: true,
+        status: 'available',
+        enabled: false,
+        autoDisabled: false,
+        platform: 'android',
+      })
+      .mockResolvedValueOnce({
+        available: false,
+        status: 'not_enrolled',
+        enabled: false,
+        autoDisabled: false,
+        platform: 'android',
+      })
+    mockEnableAndroid.mockResolvedValueOnce({
+      ok: false,
+      errorCode: 'NOT_ENROLLED',
+      isCancel: false,
+      autoDisabled: true,
+    })
+
+    const wrapper = await mountSuspended(SettingsPage, mountOptions())
+    await flushPromises()
+
+    const toggle = wrapper.find<HTMLInputElement>('[data-testid="android-biometric-toggle"]')
+    toggle.element.checked = true
+    await toggle.trigger('change')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="android-biometric-unavailable-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="android-biometric-status-banner"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('Android版で有効化時のLOCKOUT / LOCKOUT_PERMANENTは設定画面向けの案内文言を表示する', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+
+    mockEnableAndroid
+      .mockResolvedValueOnce({
+        ok: false,
+        errorCode: 'LOCKOUT',
+        isCancel: false,
+        autoDisabled: false,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        errorCode: 'LOCKOUT_PERMANENT',
+        isCancel: false,
+        autoDisabled: false,
+      })
+
+    const wrapper = await mountSuspended(SettingsPage, mountOptions())
+    await flushPromises()
+
+    const toggle = wrapper.find<HTMLInputElement>('[data-testid="android-biometric-toggle"]')
+    toggle.element.checked = true
+    await toggle.trigger('change')
+    await flushPromises()
+
+    const lockoutBanner = wrapper.find('[data-testid="android-biometric-status-banner"]').text()
+    expect(lockoutBanner).toContain('しばらく待ってから再度お試しください')
+    expect(lockoutBanner).not.toContain('PINコードで解除')
+
+    toggle.element.checked = true
+    await toggle.trigger('change')
+    await flushPromises()
+
+    const permanentBanner = wrapper.find('[data-testid="android-biometric-status-banner"]').text()
+    expect(permanentBanner).toContain('端末の画面ロック解除後に再度お試しください')
+    expect(permanentBanner).not.toContain('PINコードで解除')
+
+    wrapper.unmount()
+  })
+
+  it('Android版で一時的なセンサー利用不可（hw_unavailable）でも登録済みなら手動OFFできる', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+
+    mockGetAndroidStatus.mockResolvedValueOnce({
+      available: false,
+      status: 'hw_unavailable',
+      enabled: true,
+      autoDisabled: false,
+      platform: 'android',
+    })
+
+    const wrapper = await mountSuspended(SettingsPage, mountOptions())
+    await flushPromises()
+
+    const toggle = wrapper.find<HTMLInputElement>('[data-testid="android-biometric-toggle"]')
+    expect(toggle.element.checked).toBe(true)
+    expect(toggle.element.disabled).toBe(false)
+
+    toggle.element.checked = false
+    await toggle.trigger('change')
+    await flushPromises()
+
+    expect(mockDisableAndroid).toHaveBeenCalledOnce()
+    expect(lockStore.androidBiometricEnabled).toBe(false)
+    // OFFになった後はセンサー利用不可のため再ON不可（disabled）になる
+    expect(toggle.element.disabled).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('Android版でOS設定からアプリ復帰（focus）時に生体認証ステータスを再取得しトグルを有効化する', async () => {
+    const lockStore = useLockStore()
+    lockStore.$reset()
+    lockStore.enabled = true
+    lockStore.pinHash = 'pin-hash'
+
+    mockGetAndroidStatus
+      .mockResolvedValueOnce({
+        available: false,
+        status: 'not_enrolled',
+        enabled: false,
+        autoDisabled: false,
+        platform: 'android',
+      })
+      .mockResolvedValueOnce({
+        available: true,
+        status: 'available',
+        enabled: false,
+        autoDisabled: false,
+        platform: 'android',
+      })
+
+    const wrapper = await mountSuspended(SettingsPage, mountOptions())
+    await flushPromises()
+
+    const toggle = wrapper.find<HTMLInputElement>('[data-testid="android-biometric-toggle"]')
+    expect(toggle.element.disabled).toBe(true)
+
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+
+    expect(toggle.element.disabled).toBe(false)
+    expect(wrapper.find('[data-testid="android-biometric-unavailable-banner"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
   it('Web/PWA版ではAndroid用トグルではなく既存のWebAuthnトグルを表示する', async () => {
     mockIsAndroidNativeApp.mockReturnValue(false)
     const lockStore = useLockStore()

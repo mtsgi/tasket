@@ -50,6 +50,16 @@ const KNOWN_ERROR_CODES = new Set<BiometricAuthErrorCode>([
   'UNKNOWN',
 ])
 
+// 文字列メッセージからのフォールバック抽出時に短いコード（例: LOCKOUT / UNAVAILABLE）が
+// 長いコード（例: LOCKOUT_PERMANENT / ACTIVITY_UNAVAILABLE）を誤って先に奪わないよう文字長降順で評価する
+const ERROR_CODE_MATCHERS: Array<{ code: BiometricAuthErrorCode, pattern: RegExp }> = Array.from(KNOWN_ERROR_CODES)
+  .filter(code => code !== 'UNKNOWN')
+  .sort((a, b) => b.length - a.length)
+  .map(code => ({
+    code,
+    pattern: new RegExp(`(?:^|[^A-Z0-9_])${code}(?:$|[^A-Z0-9_])`),
+  }))
+
 const KNOWN_AVAILABILITY_STATUSES = new Set<AndroidBiometricAvailabilityStatus>([
   'available',
   'not_enrolled',
@@ -153,9 +163,9 @@ export function extractBiometricErrorCode(error: unknown): BiometricAuthErrorCod
     }
     if (typeof errObj.message === 'string') {
       const upper = errObj.message.toUpperCase()
-      for (const candidate of KNOWN_ERROR_CODES) {
-        if (candidate !== 'UNKNOWN' && upper.includes(candidate)) {
-          return candidate
+      for (const { code, pattern } of ERROR_CODE_MATCHERS) {
+        if (pattern.test(upper)) {
+          return code
         }
       }
     }
@@ -194,9 +204,13 @@ export async function getAndroidBiometricStatus(
 
   try {
     const raw = await plugin.getStatus()
-    const status = normalizeAvailabilityStatus(raw?.status)
-    const available = raw?.available === true && status === 'available'
-    const enabled = raw?.enabled === true && available
+    const rawStatus = raw?.status
+    const isKnownStatus = typeof rawStatus === 'string' && KNOWN_AVAILABILITY_STATUSES.has(rawStatus as AndroidBiometricAvailabilityStatus)
+    const status = normalizeAvailabilityStatus(rawStatus)
+    const available = isKnownStatus && raw?.available === true && status === 'available'
+    // 一時的なセンサー利用不可（hw_unavailable 等）時にも設定画面から手動 OFF できるよう登録状態は保持する。
+    // 不明ステータス（破損レスポンス）時のみ安全側で false とする。
+    const enabled = isKnownStatus && raw?.enabled === true
     const autoDisabled = raw?.autoDisabled === true
     return {
       available,
