@@ -168,6 +168,8 @@ export interface HealthConnectWriteResult {
   clientRecordVersions?: Partial<Record<HealthConnectMetricKey, number>>
   tasketSleepClientRecordIds?: string[]
   pendingDeleteSleepClientRecordIds?: string[]
+  /** 書き込み時に他アプリ由来の心拍数サンプルを確認できたか */
+  hasExternalHeartRate?: boolean
 }
 
 /**
@@ -884,6 +886,9 @@ export function applyWrittenFieldsToSyncMetadata(
   if (writeResult?.pendingDeleteSleepClientRecordIds !== undefined) {
     nextSync.pendingDeleteSleepClientRecordIds = [...writeResult.pendingDeleteSleepClientRecordIds]
   }
+  if (writeResult?.hasExternalHeartRate) {
+    nextSync.hasExternalHeartRate = true
+  }
 
   let anySucceeded = false
 
@@ -1081,10 +1086,11 @@ export function planHealthConnectBulkWrite(
     for (const field of targetFields) {
       const perm = permissions?.[field]
       const writeDenied = perm !== undefined && !perm.write
+      // 加算型3項目と心拍数は、書き込み時に他アプリ記録を確認するため読み取り権限が必須（なければローカル保存のみ）
       const readRequiredDenied = perm !== undefined
         && !perm.read
         && field !== 'sleep'
-        && isAdditiveMetric(field as HealthConnectScalarMetricKey)
+        && (field === 'heartRate' || isAdditiveMetric(field as HealthConnectScalarMetricKey))
       if (writeDenied || readRequiredDenied) {
         plan.permissionLimitedFieldsCount++
         continue
@@ -1140,4 +1146,43 @@ export interface HealthConnectBulkWriteResult {
   aborted: boolean
   /** 未処理で残った日数 */
   remainingDays: number
+}
+
+function normalizeSyncMetadataForComparison(meta?: HealthConnectSyncMetadata): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(meta ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (value === undefined) {
+      continue
+    }
+    if (Array.isArray(value)) {
+      if (value.length > 0) {
+        normalized[key] = value
+      }
+      continue
+    }
+    if (value !== null && typeof value === 'object') {
+      const inner = Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b))
+      if (inner.length > 0) {
+        normalized[key] = Object.fromEntries(inner)
+      }
+      continue
+    }
+    normalized[key] = value
+  }
+  return normalized
+}
+
+/**
+ * 同期メタデータに実質的な変更があるかを判定する
+ * undefined・空オブジェクト・空配列は未設定と同一視し、キー順序の違いも無視する
+ * （変更がない場合は不要な保存＝updated_at 更新・再同期を避けるために使用）
+ */
+export function hasHealthConnectSyncMetadataChanged(
+  previous: HealthConnectSyncMetadata | undefined,
+  next: HealthConnectSyncMetadata | undefined,
+): boolean {
+  return JSON.stringify(normalizeSyncMetadataForComparison(previous))
+    !== JSON.stringify(normalizeSyncMetadataForComparison(next))
 }

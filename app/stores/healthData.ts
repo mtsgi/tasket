@@ -19,6 +19,7 @@ import {
 import {
   applyWrittenFieldsToSyncMetadata,
   buildHealthConnectWritePayload,
+  hasHealthConnectSyncMetadataChanged,
   mergeHealthConnectDailyData,
   readHealthConnectDailyData,
   readHealthConnectDateRangeData,
@@ -755,6 +756,9 @@ export const useHealthDataStore = defineStore('healthData', {
             break
           }
 
+          // 例外・または対象項目が1つも成功せず項目単位で失敗した日は「ハード失敗」として連続エラー判定に含める
+          let isHardFailure = false
+          let dayTargetCount = 1
           try {
             // 実行中に編集された可能性があるため、日ごとに最新のローカルデータを取得する
             const latest = await getHealthDataByDate(date)
@@ -764,6 +768,7 @@ export const useHealthDataStore = defineStore('healthData', {
             else {
               const previousSync = latest.healthConnectSync
               const { payload, targetFields, localOnlyFields } = buildHealthConnectWritePayload(latest, previousSync)
+              dayTargetCount = targetFields.length || 1
               if (targetFields.length === 0) {
                 result.unchangedDays++
                 result.localOnlyFieldsCount += localOnlyFields.length
@@ -783,9 +788,12 @@ export const useHealthDataStore = defineStore('healthData', {
                     payload,
                     writeResult,
                   )
-                  // 書き込み中のフォーム編集を上書きしないよう、保存直前の最新レコードに同期メタデータのみ反映する
-                  const fresh = (await getHealthDataByDate(date)) ?? latest
-                  await this.saveHealthDataItem({ ...fresh, healthConnectSync: updatedSync })
+                  // 書き込み中にレコードが削除された場合は復活させず、フォーム編集を上書きしないよう保存直前の最新レコードに同期メタデータのみ反映する
+                  // 実質的な変更がない場合は保存しない（updated_at の不要な更新と無意味な再保存を避ける）
+                  const fresh = await getHealthDataByDate(date)
+                  if (fresh && hasHealthConnectSyncMetadataChanged(fresh.healthConnectSync, updatedSync)) {
+                    await this.saveHealthDataItem({ ...fresh, healthConnectSync: updatedSync })
+                  }
                 }
 
                 if (succeededFields.length > 0) {
@@ -798,17 +806,21 @@ export const useHealthDataStore = defineStore('healthData', {
                 if (failedFields.length > 0) {
                   result.failedDays++
                   result.failedFieldsCount += failedFields.length
+                  // ネイティブは項目単位の例外を failedFields として resolve するため、成功が0件なら連続エラーとして扱う
+                  if (succeededFields.length === 0) {
+                    isHardFailure = true
+                  }
                 }
               }
             }
-            consecutiveErrors = 0
           }
           catch (error) {
             console.error(`Failed to bulk write ${date} to Health Connect:`, error)
             result.failedDays++
-            result.failedFieldsCount += 1
-            consecutiveErrors++
+            result.failedFieldsCount += dayTargetCount
+            isHardFailure = true
           }
+          consecutiveErrors = isHardFailure ? consecutiveErrors + 1 : 0
 
           result.processedDays++
           options.onProgress?.({

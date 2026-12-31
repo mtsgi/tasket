@@ -10,6 +10,7 @@ import { HealthConnectBusyError, useHealthDataStore } from '~/stores/healthData'
 import { getAllHealthData, getHealthDataByDateRange } from '~/utils/db'
 import {
   HEALTH_CONNECT_METRICS,
+  getHealthConnectPermissions,
   planHealthConnectBulkWrite,
   resolveHealthConnectBulkWriteRange,
   type HealthConnectBulkWriteProgress,
@@ -53,6 +54,10 @@ const result = ref<HealthConnectBulkWriteResult | null>(null)
 const errorMessage = ref('')
 
 let planToken = 0
+let isUnmounted = false
+
+// モーダル表示時に最新の権限状態を再取得して保持する（権限変更後でもプレビューを正確にする）
+const currentPermissions = ref<HealthConnectPermissionsMap>(props.permissions)
 
 const modeOptions = computed<Array<{ value: HealthConnectBulkWriteRangeMode, label: string }>>(() => [
   { value: 'last30', label: t('直近30日') },
@@ -151,7 +156,7 @@ async function refreshPlan() {
       return
     }
     resolvedRange.value = { startDate: range.startDate, endDate: range.endDate }
-    plan.value = planHealthConnectBulkWrite(list, props.permissions)
+    plan.value = planHealthConnectBulkWrite(list, currentPermissions.value)
   }
   catch (e) {
     console.error('Failed to build Health Connect bulk write plan:', e)
@@ -169,7 +174,11 @@ async function refreshPlan() {
 async function loadEarliestDate() {
   try {
     const all = await getAllHealthData()
-    earliestDate.value = all.map(d => d.date).sort()[0]
+    // YYYY-MM-DD 形式の日付のみを対象に最古日を求める
+    earliestDate.value = all
+      .map(d => d.date)
+      .filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date))
+      .sort()[0]
   }
   catch (e) {
     console.error('Failed to load earliest health data date:', e)
@@ -189,16 +198,40 @@ function resetState() {
   progress.value = { processedDays: 0, totalDays: 0 }
 }
 
+async function refreshPermissions() {
+  currentPermissions.value = props.permissions
+  try {
+    const latest = await getHealthConnectPermissions()
+    currentPermissions.value = latest.permissions
+  }
+  catch (e) {
+    // 取得に失敗した場合は親から渡された権限状態を使用する
+    console.error('Failed to refresh Health Connect permissions:', e)
+  }
+}
+
 watch(() => props.show, async (visible) => {
   if (visible) {
     resetState()
-    await loadEarliestDate()
+    await Promise.all([loadEarliestDate(), refreshPermissions()])
+    if (isUnmounted || !props.show) {
+      return
+    }
     await refreshPlan()
   }
   else {
     planToken++
+    // 実行中に表示が閉じられた場合は、現在の1日分の完了後に処理を停止する
+    cancelRequested.value = true
   }
 }, { immediate: true })
+
+onBeforeUnmount(() => {
+  // 画面離脱（Androidの戻る操作等）で書き込みが裏で走り続けないよう中止を要求する
+  isUnmounted = true
+  planToken++
+  cancelRequested.value = true
+})
 
 watch([mode, customStart, customEnd], () => {
   if (props.show && phase.value === 'config') {
@@ -217,18 +250,40 @@ async function startWrite() {
   progress.value = { processedDays: 0, totalDays: plan.value?.totalLocalDays ?? 0 }
   phase.value = 'running'
   try {
-    result.value = await healthDataStore.writeRangeToHealthConnect({
+    const writeResult = await healthDataStore.writeRangeToHealthConnect({
       startDate,
       endDate,
       onProgress: (p) => {
-        progress.value = p
+        if (!isUnmounted) {
+          progress.value = p
+        }
       },
-      shouldCancel: () => cancelRequested.value,
+      shouldCancel: () => cancelRequested.value || isUnmounted,
     })
+
+    // 1日以上書き込みに成功した場合は最終同期日時を更新する（画面離脱後でも更新する）
+    if (writeResult.writtenDays > 0) {
+      try {
+        await settingsStore.updateHealthConnectSettings({
+          lastSyncedAt: new Date().toISOString(),
+        })
+      }
+      catch (e) {
+        console.error('Failed to update Health Connect lastSyncedAt:', e)
+      }
+    }
+
+    if (isUnmounted || !props.show) {
+      return
+    }
+    result.value = writeResult
     phase.value = 'result'
   }
   catch (e) {
     console.error('Failed to bulk write to Health Connect:', e)
+    if (isUnmounted || !props.show) {
+      return
+    }
     errorMessage.value = e instanceof HealthConnectBusyError
       ? t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください')
       : t('Health Connectへの一括書き込みに失敗しました')

@@ -6,6 +6,7 @@ import {
   applyWrittenFieldsToSyncMetadata,
   buildHealthConnectWritePayload,
   exportStreamOnAndroid,
+  hasHealthConnectSyncMetadataChanged,
   mergeHealthConnectDailyData,
   planHealthConnectBulkWrite,
   resolveHealthConnectBulkWriteRange,
@@ -711,6 +712,16 @@ describe('healthConnect utilities', () => {
       expect(plan.perMetric).toEqual({ bodyFatPercentage: 1, waterIntake: 1 })
     })
 
+    it('心拍数は読み取り権限がない場合、書き込み時にローカル保存のみとなるため権限不足見込みにする', () => {
+      const data = createHealthData({ date: '2025-12-10', weight: undefined, bodyFatPercentage: undefined, heartRate: 70 })
+      const permissions = { ...allPermissions, heartRate: { read: false, write: true } } as HealthConnectPermissionsMap
+
+      const plan = planHealthConnectBulkWrite([data], permissions)
+
+      expect(plan.targetDays).toBe(0)
+      expect(plan.permissionLimitedFieldsCount).toBe(1)
+    })
+
     it('全項目が権限不足の日は対象日数に含めない', () => {
       const data = createHealthData({ date: '2025-12-10', weight: 70, bodyFatPercentage: undefined })
       const permissions = { ...allPermissions, weight: { read: true, write: false } } as HealthConnectPermissionsMap
@@ -745,6 +756,39 @@ describe('healthConnect utilities', () => {
       })
       const plan = planHealthConnectBulkWrite([createHealthData({ date: '2025-12-10', weight: 70 })])
       expect(plan.targetFieldsCount).toBeGreaterThan(0)
+    })
+  })
+
+  describe('hasHealthConnectSyncMetadataChanged / hasExternalHeartRate の反映', () => {
+    it('undefined・空オブジェクト・空配列・キー順序の違いは変更なしとみなす', () => {
+      expect(hasHealthConnectSyncMetadataChanged(undefined, {
+        externalValues: {},
+        tasketValues: {},
+        clientRecordVersions: {},
+        tasketSleepClientRecordIds: [],
+      })).toBe(false)
+      expect(hasHealthConnectSyncMetadataChanged(
+        { weight: 70, externalValues: { steps: 1, waterIntake: 2 } },
+        { externalValues: { waterIntake: 2, steps: 1 }, weight: 70 },
+      )).toBe(false)
+    })
+
+    it('値・フラグ・バージョンの変更は変更ありとみなす', () => {
+      expect(hasHealthConnectSyncMetadataChanged({ weight: 70 }, { weight: 71 })).toBe(true)
+      expect(hasHealthConnectSyncMetadataChanged(undefined, { hasExternalHeartRate: true })).toBe(true)
+      expect(hasHealthConnectSyncMetadataChanged({ clientRecordVersions: { weight: 1 } }, { clientRecordVersions: { weight: 2 } })).toBe(true)
+    })
+
+    it('applyWrittenFieldsToSyncMetadata は書き込み結果の hasExternalHeartRate と検証済みローカル優先の心拍数を反映する', () => {
+      const next = applyWrittenFieldsToSyncMetadata(
+        { date: '2025-12-10', heartRate: 72 },
+        [],
+        { heartRate: 72 },
+        { localOnlyFields: ['heartRate'], externalValues: { heartRate: 65 }, hasExternalHeartRate: true },
+      )
+
+      expect(next.hasExternalHeartRate).toBe(true)
+      expect(next.heartRate).toBe(72)
     })
   })
 })

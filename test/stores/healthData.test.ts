@@ -626,6 +626,113 @@ describe('useHealthDataStore', () => {
         expect(saved.healthConnectSync?.weight).toBe(71)
       })
 
+      it('項目単位の失敗のみ（成功0件）の日が5日連続した場合も中断する', async () => {
+        const days = Array.from({ length: 8 }, (_, i) =>
+          createHealthData({ date: `2025-12-0${i + 1}`, weight: 70 + i, bodyFatPercentage: undefined }),
+        )
+        const { write } = await setupDb(days)
+        write.mockResolvedValue({
+          writtenFields: [],
+          skippedPermissionFields: [],
+          failedFields: ['weight'],
+          fieldErrors: { weight: 'Write failed' },
+        })
+        const store = useHealthDataStore()
+
+        const result = await store.writeRangeToHealthConnect(range)
+
+        expect(write).toHaveBeenCalledTimes(5)
+        expect(result).toMatchObject({ aborted: true, processedDays: 5, failedDays: 5, failedFieldsCount: 5, remainingDays: 3 })
+      })
+
+      it('権限不足・ローカル優先のみの日は連続エラーに数えない', async () => {
+        const days = Array.from({ length: 7 }, (_, i) =>
+          createHealthData({ date: `2025-12-0${i + 1}`, weight: 70 + i, bodyFatPercentage: undefined }),
+        )
+        const { write } = await setupDb(days)
+        write.mockResolvedValue({
+          writtenFields: [],
+          skippedPermissionFields: ['weight'],
+          fieldErrors: { weight: 'Permission denied' },
+        })
+        const store = useHealthDataStore()
+
+        const result = await store.writeRangeToHealthConnect(range)
+
+        expect(write).toHaveBeenCalledTimes(7)
+        expect(result).toMatchObject({ aborted: false, processedDays: 7, permissionSkippedFieldsCount: 7 })
+      })
+
+      it('例外発生時の失敗項目数は対象項目数で集計する', async () => {
+        const { write } = await setupDb([
+          createHealthData({ date: '2025-12-02', weight: 71, bodyFatPercentage: 21 }),
+        ])
+        write.mockRejectedValueOnce(new Error('native failure'))
+        const store = useHealthDataStore()
+
+        const result = await store.writeRangeToHealthConnect(range)
+
+        expect(result).toMatchObject({ failedDays: 1, failedFieldsCount: 2 })
+      })
+
+      it('同期メタデータに実質的な変更がない場合（未検証のローカル保存のみ）は保存しない', async () => {
+        const db = await import('~/utils/db')
+        const { write } = await setupDb([
+          createHealthData({ date: '2025-12-02', weight: undefined, bodyFatPercentage: undefined, steps: 3000 }),
+        ])
+        // 読み取り権限不足などで外部値を検証できなかった localOnly
+        write.mockResolvedValueOnce({
+          writtenFields: [],
+          skippedPermissionFields: [],
+          localOnlyFields: ['steps'],
+        })
+        vi.mocked(db.saveHealthData).mockClear()
+        const store = useHealthDataStore()
+
+        const result = await store.writeRangeToHealthConnect(range)
+
+        expect(result.localOnlyFieldsCount).toBe(1)
+        expect(db.saveHealthData).not.toHaveBeenCalled()
+      })
+
+      it('未同期日に他アプリ由来の心拍数がある場合、hasExternalHeartRateを永続化して再実行を冪等にする', async () => {
+        const { rows, write } = await setupDb([
+          createHealthData({ date: '2025-12-02', weight: undefined, bodyFatPercentage: undefined, heartRate: 72 }),
+        ])
+        write.mockResolvedValueOnce({
+          writtenFields: [],
+          skippedPermissionFields: [],
+          localOnlyFields: ['heartRate'],
+          externalValues: { heartRate: 65 },
+          hasExternalHeartRate: true,
+        })
+        const store = useHealthDataStore()
+
+        const first = await store.writeRangeToHealthConnect(range)
+        expect(first.localOnlyFieldsCount).toBe(1)
+        expect(rows.get('2025-12-02')?.healthConnectSync).toMatchObject({ heartRate: 72, hasExternalHeartRate: true })
+
+        write.mockClear()
+        const second = await store.writeRangeToHealthConnect(range)
+        expect(write).not.toHaveBeenCalled()
+        expect(second.unchangedDays).toBe(1)
+      })
+
+      it('書き込み中に削除されたレコードは復活させない', async () => {
+        const { rows, write } = await setupDb([
+          createHealthData({ date: '2025-12-02', weight: 71, bodyFatPercentage: undefined }),
+        ])
+        write.mockImplementationOnce(async () => {
+          rows.delete('2025-12-02')
+          return { writtenFields: ['weight'], skippedPermissionFields: [], clientRecordVersions: { weight: 1000 } }
+        })
+        const store = useHealthDataStore()
+
+        await store.writeRangeToHealthConnect(range)
+
+        expect(rows.has('2025-12-02')).toBe(false)
+      })
+
       it('期間外のデータは対象にしない', async () => {
         const { write } = await setupDb([
           createHealthData({ date: '2025-11-30', weight: 70 }),
