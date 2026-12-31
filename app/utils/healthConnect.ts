@@ -3,6 +3,7 @@
  * Capacitorネイティブプラグインの呼び出しと、日次健康データの競合解決マージ・差分書き込み計算を提供します。
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import dayjs from 'dayjs'
 import type {
   HealthData,
   HealthConnectMetricValueMap,
@@ -167,6 +168,8 @@ export interface HealthConnectWriteResult {
   clientRecordVersions?: Partial<Record<HealthConnectMetricKey, number>>
   tasketSleepClientRecordIds?: string[]
   pendingDeleteSleepClientRecordIds?: string[]
+  /** 書き込み時に他アプリ由来の心拍数サンプルを確認できたか */
+  hasExternalHeartRate?: boolean
 }
 
 /**
@@ -883,6 +886,9 @@ export function applyWrittenFieldsToSyncMetadata(
   if (writeResult?.pendingDeleteSleepClientRecordIds !== undefined) {
     nextSync.pendingDeleteSleepClientRecordIds = [...writeResult.pendingDeleteSleepClientRecordIds]
   }
+  if (writeResult?.hasExternalHeartRate) {
+    nextSync.hasExternalHeartRate = true
+  }
 
   let anySucceeded = false
 
@@ -938,4 +944,245 @@ export function applyWrittenFieldsToSyncMetadata(
   }
 
   return nextSync
+}
+
+// ============================================
+// 一括書き込み（期間選択）関連
+// ============================================
+
+/**
+ * 一括書き込みの対象期間モード
+ */
+export type HealthConnectBulkWriteRangeMode = 'last30' | 'last90' | 'custom' | 'all'
+
+/**
+ * 一括書き込み期間の解決エラー理由
+ */
+export type HealthConnectBulkWriteRangeError
+  = | 'missingDates'
+    | 'invalidDate'
+    | 'invalidOrder'
+    | 'futureDate'
+    | 'noData'
+
+export type HealthConnectBulkWriteRangeResult
+  = | { ok: true, startDate: string, endDate: string }
+    | { ok: false, reason: HealthConnectBulkWriteRangeError }
+
+const DATE_STRING_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+function isValidDateString(value: string | undefined): value is string {
+  if (!value || !DATE_STRING_PATTERN.test(value)) {
+    return false
+  }
+  const parsed = dayjs(value)
+  return parsed.isValid() && parsed.format('YYYY-MM-DD') === value
+}
+
+/**
+ * 一括書き込みの対象期間（開始日・終了日）を解決する
+ * - 直近N日は今日を含むN日間（既存の一括取得と同じ定義）
+ * - 全期間はローカル健康データの最古日〜今日
+ * - 期間指定は 開始 ≤ 終了 かつ 未来日不可
+ */
+export function resolveHealthConnectBulkWriteRange(
+  mode: HealthConnectBulkWriteRangeMode,
+  options: {
+    today: string
+    earliestDate?: string
+    customStart?: string
+    customEnd?: string
+  },
+): HealthConnectBulkWriteRangeResult {
+  const { today } = options
+  if (mode === 'last30' || mode === 'last90') {
+    const days = mode === 'last30' ? 30 : 90
+    return {
+      ok: true,
+      startDate: dayjs(today).subtract(days - 1, 'day').format('YYYY-MM-DD'),
+      endDate: today,
+    }
+  }
+
+  if (mode === 'all') {
+    if (!isValidDateString(options.earliestDate) || options.earliestDate > today) {
+      return { ok: false, reason: 'noData' }
+    }
+    return { ok: true, startDate: options.earliestDate, endDate: today }
+  }
+
+  const { customStart, customEnd } = options
+  if (!customStart || !customEnd) {
+    return { ok: false, reason: 'missingDates' }
+  }
+  if (!isValidDateString(customStart) || !isValidDateString(customEnd)) {
+    return { ok: false, reason: 'invalidDate' }
+  }
+  if (customStart > customEnd) {
+    return { ok: false, reason: 'invalidOrder' }
+  }
+  if (customEnd > today) {
+    return { ok: false, reason: 'futureDate' }
+  }
+  return { ok: true, startDate: customStart, endDate: customEnd }
+}
+
+/**
+ * 一括書き込みの事前プレビュー（見込み）
+ * Health Connectは読み取らず、ローカルデータ・前回同期メタデータ・権限状態のみから算出する
+ */
+export interface HealthConnectBulkWritePlan {
+  /** 期間内のローカル健康データ日数 */
+  totalLocalDays: number
+  /** 書き込み対象となる日付（昇順） */
+  targetDates: string[]
+  /** 書き込み対象日数 */
+  targetDays: number
+  /** 書き込み対象項目数（延べ） */
+  targetFieldsCount: number
+  /** 項目別の書き込み対象数 */
+  perMetric: Partial<Record<HealthConnectMetricKey, number>>
+  /** 書き込み対象項目がない（前回同期から変更なし）日数 */
+  unchangedDays: number
+  /** ローカル優先となる見込みの項目数（他アプリ心拍・他アプリ由来睡眠のみ手動編集） */
+  localOnlyFieldsCount: number
+  /** 権限不足で書き込めない見込みの項目数（書き込み権限なし、または加算型で読み取り権限なし） */
+  permissionLimitedFieldsCount: number
+}
+
+/**
+ * ローカルの健康データから一括書き込みの事前プレビューを算出する
+ * 既存の差分判定（buildHealthConnectWritePayload）をそのまま利用する
+ * @param dataList - 対象期間のローカル健康データ
+ * @param permissions - 項目別の権限状態（未指定の場合はすべて許可として扱う）
+ */
+export function planHealthConnectBulkWrite(
+  dataList: Array<Partial<HealthData> & { date: string }>,
+  permissions?: Partial<HealthConnectPermissionsMap>,
+): HealthConnectBulkWritePlan {
+  const plan: HealthConnectBulkWritePlan = {
+    totalLocalDays: 0,
+    targetDates: [],
+    targetDays: 0,
+    targetFieldsCount: 0,
+    perMetric: {},
+    unchangedDays: 0,
+    localOnlyFieldsCount: 0,
+    permissionLimitedFieldsCount: 0,
+  }
+
+  const sorted = [...dataList].sort((a, b) => a.date.localeCompare(b.date))
+  for (const data of sorted) {
+    plan.totalLocalDays++
+    const { targetFields, localOnlyFields } = buildHealthConnectWritePayload(data, data.healthConnectSync)
+    plan.localOnlyFieldsCount += localOnlyFields.length
+
+    if (targetFields.length === 0) {
+      plan.unchangedDays++
+      continue
+    }
+
+    let effectiveCount = 0
+    for (const field of targetFields) {
+      const perm = permissions?.[field]
+      const writeDenied = perm !== undefined && !perm.write
+      // 加算型3項目と心拍数は、書き込み時に他アプリ記録を確認するため読み取り権限が必須（なければローカル保存のみ）
+      const readRequiredDenied = perm !== undefined
+        && !perm.read
+        && field !== 'sleep'
+        && (field === 'heartRate' || isAdditiveMetric(field as HealthConnectScalarMetricKey))
+      if (writeDenied || readRequiredDenied) {
+        plan.permissionLimitedFieldsCount++
+        continue
+      }
+      effectiveCount++
+      plan.perMetric[field] = (plan.perMetric[field] ?? 0) + 1
+    }
+
+    if (effectiveCount > 0) {
+      plan.targetDays++
+      plan.targetFieldsCount += effectiveCount
+      plan.targetDates.push(data.date)
+    }
+  }
+
+  return plan
+}
+
+/**
+ * 一括書き込みの進捗
+ */
+export interface HealthConnectBulkWriteProgress {
+  processedDays: number
+  totalDays: number
+  currentDate?: string
+}
+
+/**
+ * 一括書き込みの結果サマリー
+ */
+export interface HealthConnectBulkWriteResult {
+  totalDays: number
+  processedDays: number
+  /** 1項目以上書き込みに成功した日数 */
+  writtenDays: number
+  /** 書き込みに成功した項目数（延べ） */
+  writtenFieldsCount: number
+  /** 書き込み対象がなかった（変更なし）日数 */
+  unchangedDays: number
+  /** ローカル優先・ローカル保存のみとなった項目数 */
+  localOnlyFieldsCount: number
+  /** 権限不足でスキップされた項目数 */
+  permissionSkippedFieldsCount: number
+  /** 無効値でスキップされた項目数 */
+  invalidFieldsCount: number
+  /** 失敗した日数（例外または項目失敗を含む） */
+  failedDays: number
+  /** 失敗した項目数 */
+  failedFieldsCount: number
+  /** ユーザー操作で中止されたか */
+  cancelled: boolean
+  /** 連続エラーにより中断されたか */
+  aborted: boolean
+  /** 未処理で残った日数 */
+  remainingDays: number
+}
+
+function normalizeSyncMetadataForComparison(meta?: HealthConnectSyncMetadata): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(meta ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (value === undefined) {
+      continue
+    }
+    if (Array.isArray(value)) {
+      if (value.length > 0) {
+        normalized[key] = value
+      }
+      continue
+    }
+    if (value !== null && typeof value === 'object') {
+      const inner = Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b))
+      if (inner.length > 0) {
+        normalized[key] = Object.fromEntries(inner)
+      }
+      continue
+    }
+    normalized[key] = value
+  }
+  return normalized
+}
+
+/**
+ * 同期メタデータに実質的な変更があるかを判定する
+ * undefined・空オブジェクト・空配列は未設定と同一視し、キー順序の違いも無視する
+ * （変更がない場合は不要な保存＝updated_at 更新・再同期を避けるために使用）
+ */
+export function hasHealthConnectSyncMetadataChanged(
+  previous: HealthConnectSyncMetadata | undefined,
+  next: HealthConnectSyncMetadata | undefined,
+): boolean {
+  return JSON.stringify(normalizeSyncMetadataForComparison(previous))
+    !== JSON.stringify(normalizeSyncMetadataForComparison(next))
 }

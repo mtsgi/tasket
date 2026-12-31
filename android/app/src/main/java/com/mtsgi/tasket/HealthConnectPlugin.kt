@@ -1131,6 +1131,7 @@ class HealthConnectPlugin : Plugin() {
         val outVersions = JSObject()
         var outTasketSleepIds: JSArray? = null
         var outPendingDeleteSleepIds: JSArray? = null
+        var outHasExternalHeartRate = false
 
         fun handleWriteError(metricKey: String, e: Exception) {
             if (e is SecurityException) {
@@ -1430,6 +1431,24 @@ class HealthConnectPlugin : Plugin() {
                     }
 
                     if (hasExternalHr) {
+                        // 他アプリ由来サンプルを確認できた日は、外部平均値と hasExternalHeartRate を返して
+                        // 呼び出し側が同期メタデータとして永続化できるようにする（一括書き込みの再実行を冪等にする）
+                        val hrSummary = HealthConnectSyncHelper.computeDailyHeartRateSummary(
+                            samples = records.flatMap { rec ->
+                                rec.samples.map { sample ->
+                                    HealthConnectSyncHelper.HeartRateSampleMeta(
+                                        time = sample.time,
+                                        beatsPerMinute = sample.beatsPerMinute,
+                                        dataOriginPackage = rec.metadata.dataOrigin.packageName
+                                    )
+                                }
+                            },
+                            startOfDay = startOfDay,
+                            endOfDay = endOfDay,
+                            myPackageName = myPackageName
+                        )
+                        hrSummary.externalAverageBpm?.let { outExternalValues.put("heartRate", it) }
+                        outHasExternalHeartRate = true
                         localOnlyFields.put("heartRate")
                     } else {
                         val requestedVersion = hintVersionsObj?.optLong("heartRate", 0L) ?: 0L
@@ -1772,6 +1791,9 @@ class HealthConnectPlugin : Plugin() {
         result.put("externalValues", outExternalValues)
         result.put("tasketValues", outTasketValues)
         result.put("clientRecordVersions", outVersions)
+        if (outHasExternalHeartRate) {
+            result.put("hasExternalHeartRate", true)
+        }
         if (outTasketSleepIds != null) {
             result.put("tasketSleepClientRecordIds", outTasketSleepIds)
         }

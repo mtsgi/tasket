@@ -6,8 +6,12 @@ import {
   applyWrittenFieldsToSyncMetadata,
   buildHealthConnectWritePayload,
   exportStreamOnAndroid,
+  hasHealthConnectSyncMetadataChanged,
   mergeHealthConnectDailyData,
+  planHealthConnectBulkWrite,
+  resolveHealthConnectBulkWriteRange,
   uint8ArrayToBase64,
+  type HealthConnectPermissionsMap,
 } from '~/utils/healthConnect'
 import { createHealthData } from '../helpers/factories'
 import { createSleepSessionDrafts, normalizeSleepSessionsForDate } from '~/utils/sleepSessions'
@@ -598,6 +602,193 @@ describe('healthConnect utilities', () => {
       expect(plugin.writeFileExportChunk).toHaveBeenCalledTimes(1)
       expect(plugin.finishFileExport).not.toHaveBeenCalled()
       expect(plugin.abortFileExport).toHaveBeenCalledWith({ sessionId: 'sess-android-cancel' })
+    })
+  })
+
+  describe('resolveHealthConnectBulkWriteRange', () => {
+    const today = '2025-12-31'
+
+    it('直近30日・90日は今日を含むN日間に解決する', () => {
+      expect(resolveHealthConnectBulkWriteRange('last30', { today })).toEqual({
+        ok: true,
+        startDate: '2025-12-02',
+        endDate: '2025-12-31',
+      })
+      expect(resolveHealthConnectBulkWriteRange('last90', { today })).toEqual({
+        ok: true,
+        startDate: '2025-10-03',
+        endDate: '2025-12-31',
+      })
+    })
+
+    it('全期間はローカルの最古日〜今日。データなしはnoData', () => {
+      expect(resolveHealthConnectBulkWriteRange('all', { today, earliestDate: '2024-05-01' })).toEqual({
+        ok: true,
+        startDate: '2024-05-01',
+        endDate: today,
+      })
+      expect(resolveHealthConnectBulkWriteRange('all', { today })).toEqual({ ok: false, reason: 'noData' })
+    })
+
+    it('期間指定のバリデーション（未入力・形式不正・逆転・未来日）と境界（同日・今日）', () => {
+      expect(resolveHealthConnectBulkWriteRange('custom', { today, customStart: '2025-12-01' }))
+        .toEqual({ ok: false, reason: 'missingDates' })
+      expect(resolveHealthConnectBulkWriteRange('custom', { today, customStart: '2025-02-30', customEnd: '2025-03-01' }))
+        .toEqual({ ok: false, reason: 'invalidDate' })
+      expect(resolveHealthConnectBulkWriteRange('custom', { today, customStart: '2025-12-10', customEnd: '2025-12-09' }))
+        .toEqual({ ok: false, reason: 'invalidOrder' })
+      expect(resolveHealthConnectBulkWriteRange('custom', { today, customStart: '2025-12-10', customEnd: '2026-01-01' }))
+        .toEqual({ ok: false, reason: 'futureDate' })
+      expect(resolveHealthConnectBulkWriteRange('custom', { today, customStart: '2025-12-31', customEnd: '2025-12-31' }))
+        .toEqual({ ok: true, startDate: '2025-12-31', endDate: '2025-12-31' })
+    })
+  })
+
+  describe('planHealthConnectBulkWrite', () => {
+    const allPermissions = Object.fromEntries(
+      ['steps', 'sleep', 'heartRate', 'weight', 'bodyFatPercentage', 'waterIntake', 'exerciseMinutes']
+        .map(k => [k, { read: true, write: true }]),
+    ) as HealthConnectPermissionsMap
+
+    it('未同期日は対象、前回同期値から未変更の日はスキップ、変更ありの項目のみ数える', () => {
+      const unsynced = createHealthData({ date: '2025-12-10', weight: 70, bodyFatPercentage: 20, steps: 5000 })
+      const unchanged = createHealthData({
+        date: '2025-12-11',
+        weight: 70,
+        bodyFatPercentage: 20,
+        healthConnectSync: { weight: 70, bodyFatPercentage: 20 },
+      })
+      const edited = createHealthData({
+        date: '2025-12-12',
+        weight: 69,
+        bodyFatPercentage: 20,
+        healthConnectSync: { weight: 70, bodyFatPercentage: 20 },
+      })
+
+      const plan = planHealthConnectBulkWrite([edited, unsynced, unchanged], allPermissions)
+
+      expect(plan.totalLocalDays).toBe(3)
+      expect(plan.targetDates).toEqual(['2025-12-10', '2025-12-12'])
+      expect(plan.targetDays).toBe(2)
+      expect(plan.targetFieldsCount).toBe(4)
+      expect(plan.perMetric).toEqual({ weight: 2, bodyFatPercentage: 1, steps: 1 })
+      expect(plan.unchangedDays).toBe(1)
+    })
+
+    it('他アプリ心拍がある日の心拍編集はローカル優先（書き込み対象外）として数える', () => {
+      const data = createHealthData({
+        date: '2025-12-10',
+        weight: undefined,
+        bodyFatPercentage: undefined,
+        heartRate: 70,
+        healthConnectSync: { heartRate: 60, hasExternalHeartRate: true },
+      })
+      const plan = planHealthConnectBulkWrite([data], allPermissions)
+
+      expect(plan.targetDays).toBe(0)
+      expect(plan.localOnlyFieldsCount).toBe(1)
+      expect(plan.unchangedDays).toBe(1)
+    })
+
+    it('書き込み権限なし・加算型の読み取り権限なしは権限不足見込みとして対象から除外する', () => {
+      const data = createHealthData({
+        date: '2025-12-10',
+        weight: 70,
+        bodyFatPercentage: 20,
+        steps: 5000,
+        waterIntake: 1000,
+      })
+      const permissions = {
+        ...allPermissions,
+        weight: { read: true, write: false },
+        steps: { read: false, write: true },
+        waterIntake: { read: true, write: true },
+      } as HealthConnectPermissionsMap
+
+      const plan = planHealthConnectBulkWrite([data], permissions)
+
+      expect(plan.permissionLimitedFieldsCount).toBe(2)
+      expect(plan.targetFieldsCount).toBe(2)
+      expect(plan.perMetric).toEqual({ bodyFatPercentage: 1, waterIntake: 1 })
+    })
+
+    it('心拍数は読み取り権限がない場合、書き込み時にローカル保存のみとなるため権限不足見込みにする', () => {
+      const data = createHealthData({ date: '2025-12-10', weight: undefined, bodyFatPercentage: undefined, heartRate: 70 })
+      const permissions = { ...allPermissions, heartRate: { read: false, write: true } } as HealthConnectPermissionsMap
+
+      const plan = planHealthConnectBulkWrite([data], permissions)
+
+      expect(plan.targetDays).toBe(0)
+      expect(plan.permissionLimitedFieldsCount).toBe(1)
+    })
+
+    it('全項目が権限不足の日は対象日数に含めない', () => {
+      const data = createHealthData({ date: '2025-12-10', weight: 70, bodyFatPercentage: undefined })
+      const permissions = { ...allPermissions, weight: { read: true, write: false } } as HealthConnectPermissionsMap
+
+      const plan = planHealthConnectBulkWrite([data], permissions)
+
+      expect(plan.targetDays).toBe(0)
+      expect(plan.permissionLimitedFieldsCount).toBe(1)
+      expect(plan.unchangedDays).toBe(0)
+    })
+
+    it('Tasket由来の睡眠セッション（実時刻あり）のみ睡眠の書き込み対象とする', () => {
+      const tasketSessions = normalizeSleepSessionsForDate('2025-12-10', [{ startTime: '23:30', endTime: '07:00' }])
+      const withSleep = createHealthData({
+        date: '2025-12-10',
+        weight: undefined,
+        bodyFatPercentage: undefined,
+        sleepSessions: tasketSessions,
+      })
+      const plan = planHealthConnectBulkWrite([withSleep], allPermissions)
+
+      expect(plan.perMetric.sleep).toBe(1)
+      expect(plan.targetDays).toBe(1)
+    })
+
+    it('権限未指定の場合はすべて許可として扱い、データなしは空のプランを返す', () => {
+      expect(planHealthConnectBulkWrite([])).toMatchObject({
+        totalLocalDays: 0,
+        targetDays: 0,
+        targetFieldsCount: 0,
+        unchangedDays: 0,
+      })
+      const plan = planHealthConnectBulkWrite([createHealthData({ date: '2025-12-10', weight: 70 })])
+      expect(plan.targetFieldsCount).toBeGreaterThan(0)
+    })
+  })
+
+  describe('hasHealthConnectSyncMetadataChanged / hasExternalHeartRate の反映', () => {
+    it('undefined・空オブジェクト・空配列・キー順序の違いは変更なしとみなす', () => {
+      expect(hasHealthConnectSyncMetadataChanged(undefined, {
+        externalValues: {},
+        tasketValues: {},
+        clientRecordVersions: {},
+        tasketSleepClientRecordIds: [],
+      })).toBe(false)
+      expect(hasHealthConnectSyncMetadataChanged(
+        { weight: 70, externalValues: { steps: 1, waterIntake: 2 } },
+        { externalValues: { waterIntake: 2, steps: 1 }, weight: 70 },
+      )).toBe(false)
+    })
+
+    it('値・フラグ・バージョンの変更は変更ありとみなす', () => {
+      expect(hasHealthConnectSyncMetadataChanged({ weight: 70 }, { weight: 71 })).toBe(true)
+      expect(hasHealthConnectSyncMetadataChanged(undefined, { hasExternalHeartRate: true })).toBe(true)
+      expect(hasHealthConnectSyncMetadataChanged({ clientRecordVersions: { weight: 1 } }, { clientRecordVersions: { weight: 2 } })).toBe(true)
+    })
+
+    it('applyWrittenFieldsToSyncMetadata は書き込み結果の hasExternalHeartRate と検証済みローカル優先の心拍数を反映する', () => {
+      const next = applyWrittenFieldsToSyncMetadata(
+        { date: '2025-12-10', heartRate: 72 },
+        [],
+        { heartRate: 72 },
+        { localOnlyFields: ['heartRate'], externalValues: { heartRate: 65 }, hasExternalHeartRate: true },
+      )
+
+      expect(next.hasExternalHeartRate).toBe(true)
+      expect(next.heartRate).toBe(72)
     })
   })
 })

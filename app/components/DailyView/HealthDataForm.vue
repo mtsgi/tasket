@@ -5,6 +5,7 @@
  */
 import type { HealthData, SleepSession } from '~/types/item'
 import HealthDataPreviousRecord from './HealthDataPreviousRecord.vue'
+import { HealthConnectBusyError } from '~/stores/healthData'
 import {
   areSleepSessionsEqual,
   calculateSleepSessionMinutes,
@@ -31,6 +32,8 @@ const isExpanded = ref(false)
 const isSaving = ref(false)
 const isSyncingFromHC = ref(false)
 const isWritingToHC = ref(false)
+// 他の画面・処理（設定画面の一括取得・一括書き込み等）によるHealth Connect操作の実行中フラグ
+const isHcBusy = computed(() => healthDataStore.hcOperation !== null)
 
 // 健康データのフォーム値
 const weight = ref<number | undefined>()
@@ -520,6 +523,10 @@ async function handleReadFromHealthConnect() {
   if (isSaving.value || isSyncingFromHC.value || isWritingToHC.value) {
     return
   }
+  if (isHcBusy.value) {
+    alert($t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください'))
+    return
+  }
 
   const snapshotAtSyncStart = takeCurrentFormSnapshot()
   const preSyncStoredData = healthDataStore.getHealthDataByDateString(props.date)
@@ -580,6 +587,10 @@ async function handleReadFromHealthConnect() {
   }
   catch (error) {
     console.error('Failed to read from Health Connect:', error)
+    if (error instanceof HealthConnectBusyError) {
+      alert($t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください'))
+      return
+    }
     alert($t('Health Connectからのデータ取得に失敗しました'))
   }
   finally {
@@ -594,6 +605,10 @@ async function handleReadFromHealthConnect() {
  */
 async function handleWriteToHealthConnect() {
   if (isSaving.value || isSyncingFromHC.value || isWritingToHC.value) {
+    return
+  }
+  if (isHcBusy.value) {
+    alert($t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください'))
     return
   }
 
@@ -651,6 +666,10 @@ async function handleWriteToHealthConnect() {
   }
   catch (error) {
     console.error('Failed to write to Health Connect:', error)
+    if (error instanceof HealthConnectBusyError) {
+      alert($t('Health Connectの別の処理が実行中です。完了後にもう一度お試しください'))
+      return
+    }
     alert($t('Health Connectへの書き込みに失敗しました'))
   }
   finally {
@@ -698,7 +717,7 @@ function toggleExpand() {
         <div class="hc-actions-buttons">
           <UiButton
             variant="secondary"
-            :disabled="isSyncingFromHC || isWritingToHC || isSaving"
+            :disabled="isSyncingFromHC || isWritingToHC || isSaving || isHcBusy"
             @click="handleReadFromHealthConnect"
           >
             <Icon name="mdi:cloud-download-outline" />
@@ -706,7 +725,7 @@ function toggleExpand() {
           </UiButton>
           <UiButton
             variant="secondary"
-            :disabled="isSyncingFromHC || isWritingToHC || isSaving"
+            :disabled="isSyncingFromHC || isWritingToHC || isSaving || isHcBusy"
             @click="handleWriteToHealthConnect"
           >
             <Icon name="mdi:cloud-upload-outline" />
