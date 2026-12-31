@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- 端末固有の生体認証登録フラグはOSバックアップ対象から除外する -->
+    <exclude domain="sharedpref" path="tasket_biometric_prefs.xml" />
+</full-backup-content>

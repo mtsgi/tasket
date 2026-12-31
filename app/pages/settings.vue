@@ -414,7 +414,8 @@ async function handlePinSetup(pin: string) {
     isSettingPin.value = true
     try {
       await lockStore.setPin(pin)
-      lockStore.enableLock()
+      await lockStore.enableLock()
+      await refreshAndroidBiometricStatus()
       // 成功時にモーダルを閉じてリセット
       showPinSetupModal.value = false
       pinSetupStep.value = 'initial'
@@ -437,16 +438,154 @@ async function handlePinSetup(pin: string) {
 /**
  * ロック機能を無効化
  */
-function disableLock() {
+async function disableLock() {
   const confirmed = confirm(t('ロック機能を無効化しますか？\nPINコードもリセットされます。'))
   if (confirmed) {
-    lockStore.resetPin()
+    await lockStore.resetPin()
+    biometricStatusMessage.value = ''
+    biometricStatusIsError.value = false
     alert(t('ロック機能を無効化しました'))
   }
 }
 
+// Android ネイティブ生体認証 UI状態
+const isUpdatingBiometric = ref(false)
+const isRefreshingBiometric = ref(false)
+const biometricStatusMessage = ref('')
+const biometricStatusIsError = ref(false)
+const androidBiometricStatus = computed(() => lockStore.androidBiometricStatus)
+
+const androidBiometricUnavailableMessage = computed(() => {
+  switch (androidBiometricStatus.value.status) {
+    case 'not_enrolled':
+      return t('端末の設定で生体情報（指紋・顔認証）を登録してから有効にしてください')
+    case 'no_hardware':
+    case 'unavailable':
+      return t('この端末は強い生体認証（指紋認証・対応顔認証）に対応していません')
+    case 'hw_unavailable':
+      return t('現在、生体認証センサーを利用できません。しばらく待ってから再度お試しください')
+    case 'security_update_required':
+      return t('セキュリティアップデートが必要なため、現在生体認証を利用できません')
+    default:
+      return ''
+  }
+})
+
+async function refreshAndroidBiometricStatus() {
+  if (!isAndroidApp.value || isRefreshingBiometric.value) {
+    return
+  }
+  isRefreshingBiometric.value = true
+  try {
+    const status = await lockStore.refreshAndroidBiometricStatus()
+    if (status.autoDisabled) {
+      biometricStatusMessage.value = t('端末の生体認証設定が変更されたため、生体認証は自動的に無効化されました')
+      biometricStatusIsError.value = true
+    }
+  }
+  finally {
+    isRefreshingBiometric.value = false
+  }
+}
+
+function handleSettingsVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void refreshAndroidBiometricStatus()
+  }
+}
+
+function handleSettingsFocus() {
+  void refreshAndroidBiometricStatus()
+}
+
 /**
- * 生体認証の切り替え
+ * Android ネイティブ生体認証の切り替え（有効化時は本人認証成功時のみON）
+ */
+async function handleAndroidBiometricToggle(event: Event) {
+  const input = event.target as HTMLInputElement
+  const desired = input.checked
+
+  if (isUpdatingBiometric.value) {
+    input.checked = lockStore.androidBiometricEnabled
+    return
+  }
+
+  isUpdatingBiometric.value = true
+  biometricStatusMessage.value = ''
+  biometricStatusIsError.value = false
+
+  try {
+    if (desired) {
+      const result = await lockStore.enableAndroidBiometric({
+        title: t('生体認証'),
+        subtitle: t('生体認証を有効化するための本人確認'),
+        negativeButtonText: t('キャンセル'),
+      })
+
+      if (result.ok) {
+        input.checked = true
+        biometricStatusMessage.value = t('生体認証を有効にしました')
+        biometricStatusIsError.value = false
+      }
+      else {
+        input.checked = false
+        if (!result.isCancel && result.errorCode !== 'ACTIVITY_UNAVAILABLE') {
+          const isAvailabilityError
+            = result.errorCode === 'NOT_ENROLLED'
+              || result.errorCode === 'NO_HARDWARE'
+              || result.errorCode === 'UNAVAILABLE'
+              || result.errorCode === 'HW_UNAVAILABLE'
+              || result.errorCode === 'SECURITY_UPDATE_REQUIRED'
+
+          await lockStore.refreshAndroidBiometricStatus()
+
+          // 端末側利用不可バナーが同じ文言を表示する場合は二重表示を避ける
+          const showsUnavailableBanner = !androidBiometricStatus.value.available && Boolean(androidBiometricUnavailableMessage.value)
+          if (isAvailabilityError && showsUnavailableBanner) {
+            biometricStatusMessage.value = ''
+            biometricStatusIsError.value = false
+          }
+          else {
+            biometricStatusIsError.value = true
+            if (result.errorCode === 'LOCKOUT') {
+              biometricStatusMessage.value = t('生体認証が一時的にロックされています。しばらく待ってから再度お試しください')
+            }
+            else if (result.errorCode === 'LOCKOUT_PERMANENT') {
+              biometricStatusMessage.value = t('生体認証がロックされています。端末の画面ロック解除後に再度お試しください')
+            }
+            else if (result.errorCode === 'NOT_ENROLLED') {
+              biometricStatusMessage.value = t('端末の設定で生体情報（指紋・顔認証）を登録してから有効にしてください')
+            }
+            else if (result.errorCode === 'NO_HARDWARE' || result.errorCode === 'UNAVAILABLE') {
+              biometricStatusMessage.value = t('この端末は強い生体認証（指紋認証・対応顔認証）に対応していません')
+            }
+            else if (result.errorCode === 'HW_UNAVAILABLE') {
+              biometricStatusMessage.value = t('現在、生体認証センサーを利用できません。しばらく待ってから再度お試しください')
+            }
+            else if (result.errorCode === 'SECURITY_UPDATE_REQUIRED') {
+              biometricStatusMessage.value = t('セキュリティアップデートが必要なため、現在生体認証を利用できません')
+            }
+            else {
+              biometricStatusMessage.value = t('生体認証の登録に失敗しました。デバイスが生体認証に対応しているか確認してください。')
+            }
+          }
+        }
+      }
+    }
+    else {
+      await lockStore.disableAndroidBiometric()
+      input.checked = false
+      biometricStatusMessage.value = t('生体認証を無効にしました')
+      biometricStatusIsError.value = false
+    }
+  }
+  finally {
+    isUpdatingBiometric.value = false
+  }
+}
+
+/**
+ * 生体認証の切り替え（Web/PWA WebAuthn用）
  */
 async function toggleBiometric() {
   // チェックボックスの値はすでに更新されているので、そのまま保存
@@ -466,12 +605,12 @@ async function toggleBiometric() {
   }
   else {
     // 無効化する場合はクレデンシャルをクリア
-    lockStore.clearBiometricCredential()
+    await lockStore.clearBiometricCredential()
   }
 }
 
 /**
- * 生体認証（パスキー）を登録
+ * 生体認証（パスキー）を登録（Web/PWA用）
  */
 async function registerBiometric() {
   if (typeof window === 'undefined' || !window.PublicKeyCredential) {
@@ -516,8 +655,8 @@ async function registerBiometric() {
       // クレデンシャルIDをBase64エンコードして保存
       const credentialIdArray = new Uint8Array(credential.rawId)
       const credentialId = btoa(Array.from(credentialIdArray, byte => String.fromCharCode(byte)).join(''))
-      lockStore.setBiometricCredential(credentialId)
-      lockStore.toggleBiometric(true)
+      await lockStore.setBiometricCredential(credentialId)
+      await lockStore.toggleBiometric(true)
       alert(t('生体認証を登録しました'))
     }
   }
@@ -547,10 +686,26 @@ onMounted(async () => {
   if (settingsStore.language) {
     await setLocale(settingsStore.language)
   }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleSettingsVisibilityChange)
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleSettingsFocus)
+  }
   await Promise.all([
     refreshHealthConnectStatus(),
     refreshMealAiStatus(),
+    refreshAndroidBiometricStatus(),
   ])
+})
+
+onUnmounted(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleSettingsVisibilityChange)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', handleSettingsFocus)
+  }
 })
 
 function goBack() {
@@ -1008,7 +1163,53 @@ function goBack() {
           />
         </div>
 
-        <div class="setting-item">
+        <div
+          v-if="isAndroidApp"
+          class="biometric-settings-block"
+        >
+          <div class="setting-item">
+            <div class="setting-info">
+              <h3>{{ $t('生体認証') }}</h3>
+              <p>
+                {{ lockStore.androidBiometricEnabled ? $t('登録済み - 指紋認証・顔認証を使用する') : $t('指紋認証・顔認証を使用する') }}
+              </p>
+            </div>
+            <label class="toggle-switch">
+              <input
+                type="checkbox"
+                :checked="lockStore.androidBiometricEnabled"
+                :disabled="(!androidBiometricStatus.available && !lockStore.androidBiometricEnabled) || isUpdatingBiometric"
+                data-testid="android-biometric-toggle"
+                @change="handleAndroidBiometricToggle"
+              >
+              <span class="slider" />
+            </label>
+          </div>
+
+          <div
+            v-if="!androidBiometricStatus.available && androidBiometricUnavailableMessage"
+            class="hc-info-banner warning"
+            data-testid="android-biometric-unavailable-banner"
+          >
+            <Icon name="mdi:alert-circle-outline" />
+            <span>{{ androidBiometricUnavailableMessage }}</span>
+          </div>
+
+          <div
+            v-if="biometricStatusMessage && (!(!androidBiometricStatus.available && androidBiometricUnavailableMessage) || biometricStatusMessage !== androidBiometricUnavailableMessage)"
+            class="hc-info-banner"
+            :class="{ warning: biometricStatusIsError }"
+            data-testid="android-biometric-status-banner"
+          >
+            <Icon :name="biometricStatusIsError ? 'mdi:alert-circle-outline' : 'mdi:check-circle-outline'" />
+            <span>{{ biometricStatusMessage }}</span>
+          </div>
+        </div>
+
+        <div
+          v-else
+          class="setting-item"
+        >
           <div class="setting-info">
             <h3>{{ $t('生体認証') }}</h3>
             <p>
@@ -1019,6 +1220,7 @@ function goBack() {
             <input
               v-model="lockStore.biometricEnabled"
               type="checkbox"
+              data-testid="web-biometric-toggle"
               @change="toggleBiometric"
             >
             <span class="slider" />

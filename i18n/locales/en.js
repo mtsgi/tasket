@@ -293,9 +293,28 @@ export default {
   'PINコードを設定しました': 'PIN code has been set',
   'PIN設定に失敗しました': 'Failed to set PIN',
   '生体認証を登録しました': 'Biometric authentication registered',
+  '生体認証を有効にしました': 'Biometric authentication enabled',
+  '生体認証を無効にしました': 'Biometric authentication disabled',
   '生体認証の登録に失敗しました。デバイスが生体認証に対応しているか確認してください。':
     'Failed to register biometric authentication. Please check if your device supports biometric authentication.',
   'このブラウザは生体認証に対応していません': 'This browser does not support biometric authentication',
+  '端末の設定で生体情報（指紋・顔認証）を登録してから有効にしてください':
+    'Please register biometrics (fingerprint or face) in your device settings first',
+  'この端末は強い生体認証（指紋認証・対応顔認証）に対応していません':
+    'This device does not support strong biometric authentication (fingerprint or supported face unlock)',
+  '現在、生体認証センサーを利用できません。しばらく待ってから再度お試しください':
+    'Biometric hardware is currently unavailable. Please try again later',
+  'セキュリティアップデートが必要なため、現在生体認証を利用できません':
+    'A security update is required before biometric authentication can be used',
+  '端末の生体認証設定が変更されたため、生体認証は自動的に無効化されました':
+    'Biometric authentication was automatically disabled because your device biometric settings changed',
+  '生体認証を有効化するための本人確認': 'Verify your identity to enable biometric authentication',
+  '指紋認証・顔認証でTasketのロックを解除': 'Unlock Tasket with fingerprint or face authentication',
+  'PINコードを使用': 'Use PIN code',
+  '生体認証が一時的にロックされています。しばらく待ってから再度お試しください':
+    'Biometric authentication is temporarily locked. Please wait and try again',
+  '生体認証がロックされています。端末の画面ロック解除後に再度お試しください':
+    'Biometric authentication is locked. Please unlock your device screen and try again',
 
   // Preset management
   'プリセット管理': 'Preset Management',
@@ -448,6 +467,17 @@ export default {
   'PINコードが正しくありません（残り{count}回）': 'Incorrect PIN ({count} attempts remaining)',
   '試行回数が上限に達しました': 'Maximum attempts reached',
   '認証エラーが発生しました': 'Authentication error occurred',
+  '生体認証で解除': 'Unlock with Biometrics',
+  '生体認証に失敗しました': 'Biometric authentication failed',
+  'アプリを再起動してください': 'Please restart the app',
+  '生体認証が一時的にロックされました。しばらく待つか、PINコードで解除してください':
+    'Biometric authentication is temporarily locked. Please wait or unlock with your PIN code',
+  '生体認証がロックされました。PINコードで解除してください':
+    'Biometric authentication is locked. Please unlock with your PIN code',
+  '端末の生体認証設定が変更されたため、生体認証を無効化しました。PINコードで解除してください':
+    'Biometric authentication was disabled due to device setting changes. Please unlock with your PIN code',
+  '生体認証を一時的に利用できません。PINコードで解除してください':
+    'Biometric authentication is temporarily unavailable. Please unlock with your PIN code',
 
   // Item Form
   'TODOのプリセットがありません': 'No TODO presets available',

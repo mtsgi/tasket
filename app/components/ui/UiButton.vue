@@ -14,6 +14,8 @@ defineProps<{
   disabled?: boolean
   /** ボタンのtype属性 */
   type?: 'button' | 'submit' | 'reset'
+  /** 関連付けるフォームのid属性 */
+  form?: string
   /** aria-label属性 */
   ariaLabel?: string
 }>()
@@ -26,6 +28,7 @@ const emit = defineEmits<{
 <template>
   <button
     :type="type || 'button'"
+    :form="form"
     class="ui-btn"
     :class="{
       'ui-btn--primary': variant === 'primary',

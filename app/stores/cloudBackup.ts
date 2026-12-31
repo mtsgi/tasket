@@ -545,6 +545,8 @@ export const useCloudBackupStore = defineStore('cloudBackup', {
             releasePreparedBackupReferences(data)
 
             streakStore.closeDailyModal()
+            // バックアップ復元時は同一端末であっても生体認証を常に無効化する
+            await useLockStore().syncBiometricDisabledAfterRestore()
             if (shouldReloadSettings) {
               await useSettingsStore().loadSettings()
               await useLockStore().loadSettings()

@@ -310,6 +310,8 @@ async function importData(event: Event) {
             // DB反映後に検証済みオブジェクト参照を解放してから Pinia ストアを再読込する
             releasePreparedBackupReferences(data)
 
+            // バックアップ復元時は同一端末であっても生体認証を常に無効化する
+            await lockStore.syncBiometricDisabledAfterRestore()
             if (shouldReloadSettings) {
               await settingsStore.loadSettings()
               await lockStore.loadSettings()
@@ -370,6 +372,7 @@ async function clearAllData() {
       await streakStore.runWithAutoCheckInSuspended(async () => {
         // IndexedDBデータベースを完全に削除（他タブでブロックされた場合は完了まで待機）
         await deleteDB()
+        await lockStore.disableAndroidBiometric()
 
         // すべてのPiniaストアをリセット
         itemsStore.$reset()
